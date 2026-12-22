@@ -1,0 +1,121 @@
+= NaMi-easyVerein-Sync
+
+Ein lokales Python-Programm zum Anzeigen der Mitglieder der eigenen Gruppierung.
+Die Liste enthält Mitgliedsnummer, Name, Geburtsdatum, Beitragsart und Stufe.
+Die Spalte „Stufe“ zeigt zusätzlich „Leiter“, wenn eine Tätigkeit als LeiterIn
+in der eigenen Gruppierung aktuell aktiv ist.
+Sie lässt sich nach Name, Stufe, Status und Beitragsart filtern. Standardmäßig
+werden aktive Mitglieder angezeigt; für andere Status den Filter ändern.
+Um einen Zellinhalt zu kopieren, die Zeile markieren, mit der Maus auf die
+Zelle zeigen und `Strg+C` drücken. Der Inhalt lässt sich anschließend mit
+`Strg+V` einfügen.
+Beitragsart und Leiter-Tätigkeiten werden über zusätzliche NaMi-Abfragen
+ermittelt. Das Laden kann deshalb länger dauern.
+
+== Übertragungsvorschau
+
+Nach dem Laden ein Mitglied markieren und *Übertragungsvorschau* wählen.
+Die Vorschau zeigt die aus NaMi geladenen Daten einschließlich Eintrittsdatum,
+Adresse und ermittelter aktiver Stufen. Die Anzeige dient ausschließlich der
+Prüfung: Eine Übertragung nach easyVerein ist noch nicht verfügbar.
+Insbesondere ist noch ungeklärt, wie bei einer Neuanlage der Mitgliederzugang
+und automatische Benachrichtigungen zuverlässig verhindert werden können.
+Der bestehende easyVerein-Abgleich berücksichtigt nur aktive Mitgliedschaften;
+ein `Nein` in der Vorschau ist keine Freigabe zur Neuanlage.
+
+== Abgleich mit easyVerein
+
+Der Abgleich ist optional und erfolgt ausschließlich lesend. In easyVerein
+unter *Einstellungen > API* einen API-Schlüssel mit einer eigenen Rolle und
+Leserechten für Mitglieder und individuelle Mitgliederfelder erstellen.
+Schlüssel nicht per Chat weitergeben.
+
+Im Programm *API-Schlüssel speichern / ersetzen* wählen und den Schlüssel eingeben. Er
+wird in der Windows-Anmeldeinformationsverwaltung des angemeldeten Benutzers
+gespeichert, nicht in der Projektdatei. Über denselben Button kann er ersetzt
+werden. Der angezeigte Speicherstatus ist keine Gültigkeitsprüfung. Beim
+Abgleich meldet das Programm einen abgelehnten Schlüssel und weist darauf hin,
+wenn easyVerein eine Erneuerung empfiehlt. Die Erneuerung erfolgt nicht
+automatisch; einen neuen Schlüssel in easyVerein erstellen und hier ersetzen.
+Die https://docs.easyverein.com/api/authentication#token-erneuerung[API-Dokumentation]
+nennt derzeit 30 Tage Gültigkeit.
+
+Nach dem Laden der NaMi-Mitglieder *Mit easyVerein abgleichen* wählen. Das
+individuelle Mitgliederfeld muss exakt `DPSG Mitglieds-Nr.` heißen. Der Abgleich
+vergleicht die Mitgliedsnummern als Text; führende Nullen bleiben relevant.
+Er berücksichtigt nur aktive NaMi-Mitglieder und in easyVerein keine
+Antragsteller, künftigen Eintritte oder bereits ausgetretenen Mitglieder.
+Die easyVerein-Daten werden nur für den Abgleich abgerufen und nicht lokal
+gespeichert. Die Zuverlässigkeit hängt von den Leserechten des Schlüssels ab.
+
+Die Spalte *easyVerein* zeigt:
+
+* `Ja`: eine passende aktive Mitgliedschaft.
+* `Nein`: keine passende aktive Mitgliedschaft gefunden.
+* `Mehrdeutig`: dieselbe Nummer gehört zu mehreren aktiven oder hinsichtlich
+  des Eintrittsdatums ungeklärten Mitgliedschaften.
+* `Ungeklärt`: ein passender Eintrag hat kein Eintrittsdatum oder eine
+  Feldzuordnung mit dieser Nummer hat keine lesbare Mitgliedsreferenz.
+* `Nicht geprüft`: noch kein erfolgreicher Abgleich oder kein aktives
+  NaMi-Mitglied.
+
+Ein erneutes Laden der NaMi-Mitglieder oder Ersetzen des Schlüssels setzt die
+Abgleichsergebnisse zurück. Fehler beim Abruf werden nicht als `Nein` gewertet.
+Liefert easyVerein Feldzuordnungen ohne Mitgliedsreferenz, zeigt die App deren
+Anzahl in der Statuszeile. Die Daten und Zugriffsrechte sollten in easyVerein
+geprüft werden.
+Sind alle Mitgliederfilter aufgehoben (insbesondere Status `Alle`), erscheint
+für jede dieser Zuordnungen eine zusätzliche Zeile mit der DPSG-Nummer oder
+`(keine Nummer)` und der Feldzuordnungs-ID. Diese Zeilen sind keine bestätigten
+Mitgliedschaften; Namen und andere Mitgliedsdaten sind nicht bekannt.
+
+== Voraussetzungen und Start
+
+Python 3.11 oder neuer, Git, Internetzugang und ein berechtigter NaMi-Zugang
+werden benötigt. Die Umgebung einmalig unter Windows im Programmverzeichnis
+einrichten:
+
+[source,powershell]
+----
+uv sync
+----
+
+Anschließend die Anwendung per Doppelklick auf `start-nami-easyverein-sync.bat` starten.
+Alternativ ist der Start mit `uv run python app.py` möglich.
+
+Einrichtung und Start ohne `uv`:
+
+[source,powershell]
+----
+python -m venv .venv
+.\.venv\Scripts\python -m pip install .
+.\.venv\Scripts\python app.py
+----
+
+PyNaMi wird direkt aus dem verlinkten Git-Repository installiert. Das
+gleichnamige PyPI-Paket ist ein anderes Projekt.
+
+== Nutzung und Datenschutz
+
+Über *NaMi-Zugangsdaten speichern / ersetzen* Mitgliedsnummer und Passwort
+eingeben. Beide werden in der Windows-Anmeldeinformationsverwaltung des
+angemeldeten Benutzers gespeichert, nicht in der Projektdatei. Über denselben
+Button lassen sie sich ersetzen. Der Speicherstatus ist keine Gültigkeitsprüfung.
+*Mitglieder laden* verwendet die gespeicherten Zugangsdaten automatisch.
+Nach dem Ersetzen werden die angezeigten Mitglieder und Abgleichsergebnisse
+zurückgesetzt und müssen erneut geladen werden.
+Die bisher gespeicherten NaMi- und easyVerein-Zugangsdaten bleiben trotz der
+Umbenennung verfügbar.
+Die Daten bleiben bis zum Schließen des Programms im Arbeitsspeicher;
+sie werden nicht als Datei gespeichert. Die Verbindung zu NaMi wird nach dem
+Abruf beendet. Nur Daten anzeigen, für die eine Berechtigung besteht.
+
+Eine Neuanlage von Mitgliedern und ein Dateiexport sind noch nicht enthalten.
+Die verwendete PyNaMi-Bibliothek dokumentiert die Neuanlage selbst noch als
+offene Funktion. Da die Bibliothek als Alpha gekennzeichnet ist, kann sich
+ihre Kompatibilität mit NaMi ändern.
+
+== Lizenz
+
+Dieses Projekt steht unter der MIT-Lizenz. Die Lizenzbedingungen stehen in
+`LICENSE`.

@@ -1,0 +1,237 @@
+import unittest
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from pynami.constants import DEFAULT_PARAMS
+from requests.exceptions import RequestException
+
+from nami_service import (
+    Mitglied, filtern, ist_leiter, mitglieder_laden, stufen,
+    zugangsdaten_laden, zugangsdaten_speichern,
+)
+
+
+def eintrag(id_, status="Aktiv"):
+    return SimpleNamespace(
+        id=id_, mitgliedsNummer=id_ + 100, vorname="Anna", nachname="Muster",
+        geburtsDatum=date(2012, 4, 3), beitragsarten="", stufe="Wölflinge",
+        status=status,
+    )
+
+
+class FakeNaMi:
+    def __init__(self, config):
+        self.s = SimpleNamespace(
+            request=lambda *args, **kwargs: None, close=lambda: None, get=self.get_detail,
+        )
+        self.grpId = 1234
+        self.seiten = [[eintrag(1)], [eintrag(2, "Inaktiv")], []]
+        self.abrufe = []
+        self.detailabrufe = []
+        self.abgemeldet = False
+
+    def auth(self, username, password):
+        self.auth_params = dict(DEFAULT_PARAMS)
+
+    def search_all(self, **kwargs):
+        self.abrufe.append((dict(DEFAULT_PARAMS), kwargs))
+        return self.seiten.pop(0)
+
+    def get_detail(self, url, params=None):
+        if url.endswith("/flist"):
+            return []
+        id_ = int(url.rsplit("/", 1)[-1])
+        self.detailabrufe.append(id_)
+        return {
+            "beitragsart": {1: "Normal", 2: "Ermäßigt"}[id_],
+            "eintrittsdatum": "2021-06-01 00:00:00",
+            "strasse": "Musterstraße 7a",
+            "plz": "01234",
+            "ort": "Musterstadt",
+            "kontoverbindung": {
+                "id": 1, "institut": None, "kontoinhaber": None, "kontonummer": None,
+                "bankleitzahl": None, "iban": None, "bic": None,
+            },
+        }
+
+    def _check_response(self, response):
+        return response
+
+    def logout(self):
+        self.abgemeldet = True
+
+
+class NaMiServiceTests(unittest.TestCase):
+    def test_zugangsdaten_werden_zusammen_gespeichert_und_geladen(self):
+        with patch("nami_service.WinVaultKeyring") as vault:
+            zugangsdaten_speichern(" 00123 ", " passwort ")
+            service, user, daten = vault.return_value.set_password.call_args.args
+            vault.return_value.get_password.return_value = daten
+            self.assertEqual(zugangsdaten_laden(), ("00123", " passwort "))
+            vault.return_value.get_password.assert_called_once_with(service, user)
+
+    def test_zugangsdaten_fehlend_oder_beschaedigt(self):
+        with patch("nami_service.WinVaultKeyring") as vault:
+            vault.return_value.get_password.return_value = None
+            self.assertIsNone(zugangsdaten_laden())
+            for daten in ('{}', '{"nummer":"123","passwort":""}', '[]', 'invalid'):
+                with self.subTest(daten=daten):
+                    vault.return_value.get_password.return_value = daten
+                    with self.assertRaises(ValueError):
+                        zugangsdaten_laden()
+            for nummer, passwort in (("", "passwort"), ("123", "")):
+                with self.assertRaises(ValueError):
+                    zugangsdaten_speichern(nummer, passwort)
+            vault.return_value.set_password.assert_not_called()
+
+    def test_paginierung_und_abmeldung(self):
+        nami = FakeNaMi({})
+        with patch("nami_service.NaMi", return_value=nami):
+            mitglieder = mitglieder_laden("123", "passwort")
+        self.assertEqual([m.nummer for m in mitglieder], ["101", "102"])
+        self.assertEqual(mitglieder[0].geburtsdatum, date(2012, 4, 3))
+        self.assertEqual([m.beitragsart for m in mitglieder], ["Normal", "Ermäßigt"])
+        self.assertEqual(mitglieder[0].eintrittsdatum, date(2021, 6, 1))
+        self.assertEqual((mitglieder[0].strasse, mitglieder[0].plz, mitglieder[0].ort),
+                         ("Musterstraße 7a", "01234", "Musterstadt"))
+        self.assertEqual(nami.detailabrufe, [1, 2])
+        self.assertEqual([aufruf[1]["start"] for aufruf in nami.abrufe], [0, 1, 2])
+        self.assertTrue(nami.abgemeldet)
+        self.assertEqual(DEFAULT_PARAMS, {"page": 1, "start": 0, "limit": 10000})
+
+    def test_doppelte_seite_wird_als_fehler_gemeldet(self):
+        nami = FakeNaMi({})
+        nami.seiten = [[eintrag(1)], [eintrag(1)]]
+        with patch("nami_service.NaMi", return_value=nami):
+            with self.assertRaisesRegex(ValueError, "doppelte"):
+                mitglieder_laden("123", "passwort")
+        self.assertTrue(nami.abgemeldet)
+        self.assertEqual([aufruf[1]["start"] for aufruf in nami.abrufe], [0, 1])
+
+    def test_fehler_beim_detailabruf_wird_gemeldet(self):
+        nami = FakeNaMi({})
+        with patch.object(nami.s, "get", side_effect=RequestException("Detailabruf fehlgeschlagen")):
+            with patch("nami_service.NaMi", return_value=nami):
+                with self.assertRaisesRegex(RequestException, "Detailabruf fehlgeschlagen"):
+                    mitglieder_laden("123", "passwort")
+        self.assertTrue(nami.abgemeldet)
+
+    def test_fehlende_beitragsart_wird_gemeldet(self):
+        nami = FakeNaMi({})
+        with patch.object(nami.s, "get", return_value={}):
+            with patch("nami_service.NaMi", return_value=nami):
+                with self.assertRaises(KeyError):
+                    mitglieder_laden("123", "passwort")
+        self.assertTrue(nami.abgemeldet)
+
+    def test_filter_kombinieren_und_name_in_beiden_reihenfolgen(self):
+        mitglieder = [
+            Mitglied("1", "Anna", "Muster", None, "Normal", "Wölflinge", "Aktiv"),
+            Mitglied("2", "Ben", "Muster", None, "Ermäßigt", "Rover", "Inaktiv"),
+        ]
+        ergebnis = filtern(mitglieder, "muster anna", "Wölflinge", "aktiv", "Normal")
+        self.assertEqual([m.nummer for m in ergebnis], ["1"])
+        self.assertEqual(filtern(mitglieder, "", "Rover", "Aktiv", ""), [])
+
+    def test_leiter_in_stufe_und_stufenfilter(self):
+        leiter = Mitglied("1", "Anna", "Muster", None, "Normal", "Rover", "Aktiv", True)
+        ohne_stufe = Mitglied("2", "Ben", "Muster", None, "Normal", "", "Aktiv", True)
+        ohne_leiter = Mitglied("3", "Clara", "Muster", None, "Normal", "Rover", "Aktiv")
+        self.assertEqual(stufen(leiter), ("Rover", "Leiter"))
+        self.assertEqual(stufen(ohne_stufe), ("Leiter",))
+        self.assertEqual(stufen(ohne_leiter), ("Rover",))
+        mitglieder = [leiter, ohne_stufe, ohne_leiter]
+        self.assertEqual([m.nummer for m in filtern(mitglieder, "", "Leiter", "", "")], ["1", "2"])
+        self.assertEqual([m.nummer for m in filtern(mitglieder, "", "Rover", "", "")], ["1", "3"])
+
+    def test_leiter_nur_aktive_taetigkeit_der_eigenen_gruppierung(self):
+        heute = date(2026, 12, 22)
+        aktivitaeten = [
+            {"id": 1, "entries_aktivVon": "2020-01-01 00:00:00",
+             "entries_aktivBis": "2026-12-21 00:00:00"},
+            {"id": 2, "entries_aktivVon": "2026-12-23 00:00:00",
+             "entries_aktivBis": None},
+            {"id": 3, "entries_aktivVon": "2020-01-01 00:00:00",
+             "entries_aktivBis": None},
+            {"id": 4, "entries_aktivVon": "2020-01-01 00:00:00",
+             "entries_aktivBis": "2026-12-22 00:00:00"},
+        ]
+        details = {
+            3: {"taetigkeitId": 6, "gruppierungId": 9999},
+            4: {"taetigkeitId": 6, "gruppierungId": 1234},
+        }
+        aufrufe = []
+
+        def get(url, params=None):
+            aufrufe.append(url)
+            if url.endswith("/flist"):
+                return aktivitaeten if params["start"] == 0 else []
+            return details[int(url.rsplit("/", 1)[-1])]
+
+        nami = FakeNaMi({})
+        nami.s.get = get
+        self.assertTrue(ist_leiter(nami, 1, heute))
+        self.assertEqual([url.rsplit("/", 1)[-1] for url in aufrufe], ["flist", "3", "4"])
+        details[4]["taetigkeitId"] = 1
+        self.assertFalse(ist_leiter(nami, 1, heute))
+
+    def test_taetigkeiten_werden_vollstaendig_paginiert(self):
+        nami = FakeNaMi({})
+        starts = []
+
+        def get(url, params=None):
+            if url.endswith("/flist"):
+                starts.append(params["start"])
+                if params["start"] == 0:
+                    return [{"id": 1, "entries_aktivVon": "2020-01-01 00:00:00",
+                             "entries_aktivBis": None}]
+                if params["start"] == 1:
+                    return [{"id": 2, "entries_aktivVon": "2020-01-01 00:00:00",
+                             "entries_aktivBis": None}]
+                return []
+            return {"taetigkeitId": 6 if url.endswith("/2") else 1, "gruppierungId": 1234}
+
+        nami.s.get = get
+        self.assertTrue(ist_leiter(nami, 1, date(2026, 12, 22)))
+        self.assertEqual(starts, [0, 1])
+
+    def test_mehrere_aktive_stufen_werden_geladen(self):
+        nami = FakeNaMi({})
+        nami.seiten = [[eintrag(1)], []]
+        def get(url, params=None):
+            if url.endswith("/flist"):
+                return ([{"id": 11, "entries_aktivVon": "2020-01-01 00:00:00",
+                          "entries_aktivBis": None},
+                         {"id": 12, "entries_aktivVon": "2020-01-01 00:00:00",
+                          "entries_aktivBis": None},
+                         {"id": 13, "entries_aktivVon": "2020-01-01 00:00:00",
+                          "entries_aktivBis": None}] if params["start"] == 0 else [])
+            if url.endswith("/11"):
+                return {"taetigkeitId": 1, "gruppierungId": 1234, "untergliederungId": 1}
+            if url.endswith("/12"):
+                return {"taetigkeitId": 1, "gruppierungId": 1234, "untergliederungId": "2"}
+            if url.endswith("/13"):
+                return {"taetigkeitId": 6, "gruppierungId": 1234, "untergliederungId": ""}
+            return nami.get_detail(url, params)
+        nami.s.get = get
+        with patch("nami_service.NaMi", return_value=nami):
+            mitglied = mitglieder_laden("123", "passwort")[0]
+        self.assertEqual(mitglied.aktive_stufen, ("Wölfling", "Jungpfadfinder"))
+        self.assertEqual(stufen(mitglied), ("Wölflinge", "Jungpfadfinder", "Leiter"))
+
+    def test_fehlende_daten_sind_in_der_vorschau_erkennbar(self):
+        nami = FakeNaMi({})
+        nami.seiten = [[eintrag(1)], []]
+        with patch.object(nami.s, "get", side_effect=lambda url, params=None:
+                          [] if url.endswith("/flist") else {
+                              "beitragsart": "Normal", "eintrittsdatum": None, "strasse": None,
+                          }):
+            with patch("nami_service.NaMi", return_value=nami):
+                mitglied = mitglieder_laden("123", "passwort")[0]
+        self.assertIsNone(mitglied.eintrittsdatum)
+        self.assertEqual((mitglied.strasse, mitglied.plz, mitglied.ort), ("", "", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

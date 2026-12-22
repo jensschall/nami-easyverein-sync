@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nami-easyverein-sync"
+version = "0.1.0"
+description = "Lokale Oberfläche für den Abgleich von NaMi und easyVerein"
+requires-python = ">=3.11"
+dependencies = [
+    "pynami @ git+https://github.com/sscholz93/pynami.git@2c7116837fe3ee1eeb8c11f839dba764069cb08d",
+    "marshmallow>=3.13,<4",
+    "requests>=2,<3",
+    "keyring>=25,<26",
+]
+
+[tool.setuptools]
+py-modules = ["app", "nami_service", "easyverein_service"]
