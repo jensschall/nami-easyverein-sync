@@ -1,17 +1,34 @@
 import queue
 import threading
 import tkinter as tk
+from collections import Counter
+from datetime import date
 from tkinter import messagebox, simpledialog, ttk
 
 from marshmallow import ValidationError
 from requests import HTTPError
 
 from easyverein_service import (
-    EasyVereinFehler, mitgliedsnummern_laden, schluessel_laden, schluessel_speichern,
+    EasyVereinStatus, EasyVereinFehler, mitgliedsnummern_laden, schluessel_laden,
+    schluessel_speichern,
 )
 from nami_service import (
     filtern, mitglieder_laden, stufen, zugangsdaten_laden, zugangsdaten_speichern,
 )
+
+EASY_STATUS_KENNZAHLEN = (
+    EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN,
+    EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN,
+    EasyVereinStatus.MEHRERE_TREFFER,
+    EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR,
+    EasyVereinStatus.MITGLIEDSNUMMER_FEHLT,
+)
+EASY_STATUS_ABWEICHUNGEN = frozenset((
+    EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN,
+    EasyVereinStatus.MEHRERE_TREFFER,
+    EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR,
+    EasyVereinStatus.MITGLIEDSNUMMER_FEHLT,
+))
 
 
 def validierungsdetails(meldungen, pfad=""):
@@ -29,95 +46,620 @@ class Anwendung(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("NaMi-easyVerein-Sync")
-        self.geometry("1100x600")
+        self.geometry("1320x780")
+        self.minsize(1040, 680)
+        self._design_einrichten()
         self.mitglieder = []
+        self.nami_geladen = False
         self.ergebnisse = queue.Queue()
         self.easy_ergebnisse = queue.Queue()
         self.easy_status = {}
         self.easy_unzugeordnet = ()
         self.tabellen_mitglieder = {}
         self.laeuft = False
+        self.easy_abgeglichen = False
+        self.nur_abweichungen = tk.BooleanVar(value=False)
+        self.sortierungen = {}
+        self.detail_werte = {}
 
-        anmeldung = ttk.LabelFrame(self, text="NaMi-Anmeldung")
-        anmeldung.pack(fill="x", padx=12, pady=8)
+        hauptbereich = ttk.Frame(self, style="App.TFrame", padding=(20, 16))
+        hauptbereich.pack(fill="both", expand=True)
+
+        kopf = ttk.Frame(hauptbereich, style="App.TFrame")
+        kopf.pack(fill="x", pady=(0, 14))
+        ttk.Label(kopf, text="Mitgliederabgleich", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(
+            kopf,
+            text="Schritt 1: NaMi-Mitglieder laden. Optional Schritt 2: mit easyVerein abgleichen.",
+            style="Subtitle.TLabel",
+        ).pack(anchor="w", pady=(2, 0))
+
+        verbindungen = ttk.Frame(hauptbereich, style="App.TFrame")
+        verbindungen.pack(fill="x", pady=(0, 10))
+        verbindungen.columnconfigure(0, weight=3)
+        verbindungen.columnconfigure(1, weight=2)
+
+        anmeldung = ttk.LabelFrame(
+            verbindungen, text="1 · NaMi (erforderlich)",
+            style="Primary.Card.TLabelframe", padding=(12, 8)
+        )
+        anmeldung.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         self.zugangsdaten_button = ttk.Button(
-            anmeldung, text="NaMi-Zugangsdaten speichern / ersetzen",
+            anmeldung, text="Zugangsdaten speichern / ersetzen",
             command=self.zugangsdaten_eingeben,
         )
-        self.zugangsdaten_button.pack(side="left", padx=5, pady=5)
-        self.laden = ttk.Button(anmeldung, text="Mitglieder laden", command=self.starten)
-        self.laden.pack(side="left", padx=5, pady=5)
+        self.zugangsdaten_button.grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.laden = ttk.Button(
+            anmeldung, text="Mitglieder laden", command=self.starten, style="Accent.TButton"
+        )
+        self.laden.grid(row=0, column=1, sticky="w")
         self.zugangsdaten_status = tk.StringVar()
-        ttk.Label(anmeldung, textvariable=self.zugangsdaten_status).pack(side="left", padx=5)
+        self.zugangsdaten_status_label = ttk.Label(
+            anmeldung, textvariable=self.zugangsdaten_status, style="Status.Neutral.TLabel"
+        )
+        self.zugangsdaten_status_label.grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(8, 0)
+        )
         try:
             nami_gespeichert = bool(zugangsdaten_laden())
         except Exception as fehler:
             nami_gespeichert = False
             self.zugangsdaten_status.set(f"Zugangsdatenstatus nicht verfügbar ({type(fehler).__name__}).")
+            self.zugangsdaten_status_label.configure(style="Status.Error.TLabel")
         else:
             self.zugangsdaten_status.set(
                 "Zugangsdaten gespeichert; Gültigkeit nicht geprüft." if nami_gespeichert
                 else "Keine NaMi-Zugangsdaten gespeichert."
             )
 
-        easy = ttk.LabelFrame(self, text="easyVerein")
-        easy.pack(fill="x", padx=12, pady=4)
+        easy = ttk.LabelFrame(
+            verbindungen, text="2 · easyVerein (optional)", style="Card.TLabelframe", padding=(12, 8)
+        )
+        easy.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         self.schluessel_button = ttk.Button(easy, text="API-Schlüssel speichern / ersetzen",
-                                             command=self.schluessel_eingeben)
-        self.schluessel_button.pack(side="left", padx=5, pady=5)
+                                            command=self.schluessel_eingeben)
+        self.schluessel_button.grid(row=0, column=0, sticky="w", padx=(0, 8))
         self.abgleich_button = ttk.Button(easy, text="Mit easyVerein abgleichen",
-                                           command=self.abgleichen, state="disabled")
-        self.abgleich_button.pack(side="left", padx=5, pady=5)
-        self.vorschau_button = ttk.Button(easy, text="Übertragungsvorschau",
-                                           command=self.uebertragungsvorschau, state="disabled")
-        self.vorschau_button.pack(side="left", padx=5, pady=5)
+                                          command=self.abgleichen, state="disabled",
+                                          style="Accent.TButton")
+        self.abgleich_button.grid(row=0, column=1, sticky="w")
         self.schluessel_status = tk.StringVar()
-        ttk.Label(easy, textvariable=self.schluessel_status).pack(side="left", padx=5)
+        self.schluessel_status_label = ttk.Label(
+            easy, textvariable=self.schluessel_status, style="Status.Neutral.TLabel"
+        )
+        self.schluessel_status_label.grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(8, 0)
+        )
         try:
             gespeichert = bool(schluessel_laden())
         except Exception as fehler:
             self.schluessel_status.set(f"Schlüsselstatus nicht verfügbar ({type(fehler).__name__}).")
+            self.schluessel_status_label.configure(style="Status.Error.TLabel")
         else:
             self.schluessel_status.set("Schlüssel gespeichert; Gültigkeit nicht geprüft." if gespeichert
                                        else "Kein API-Schlüssel gespeichert.")
 
-        filterrahmen = ttk.LabelFrame(self, text="Liste filtern")
-        filterrahmen.pack(fill="x", padx=12, pady=4)
+        filterrahmen = ttk.LabelFrame(
+            hauptbereich, text="Mitglieder filtern", style="Card.TLabelframe", padding=(12, 8)
+        )
+        filterrahmen.pack(fill="x", pady=(0, 10))
         self.filter = {}
-        for spalte, bezeichnung in enumerate(("Name", "Stufe", "Status", "Beitragsart")):
-            ttk.Label(filterrahmen, text=bezeichnung).grid(row=0, column=spalte, padx=5, sticky="w")
-            variable = tk.StringVar()
-            self.filter[bezeichnung] = variable
-            if bezeichnung == "Name":
-                feld = ttk.Entry(filterrahmen, textvariable=variable)
-            else:
-                feld = ttk.Combobox(filterrahmen, textvariable=variable, state="readonly")
-                setattr(self, f"auswahl_{bezeichnung}", feld)
-            feld.grid(row=1, column=spalte, padx=5, pady=5, sticky="ew")
-            filterrahmen.columnconfigure(spalte, weight=1)
-            variable.trace_add("write", self.anzeigen)
+        self._erweiterte_filter_sichtbar = False
+        self._filterfeld_erstellen(filterrahmen, "Name", 0)
+        self._filterfeld_erstellen(filterrahmen, "easyVerein-Status", 1)
+        filterrahmen.columnconfigure(0, weight=2)
+        filterrahmen.columnconfigure(1, weight=2)
+        self.weitere_filter_button = ttk.Button(
+            filterrahmen, text="Weitere Filter anzeigen ▸",
+            command=self._weitere_filter_umschalten,
+        )
+        self.weitere_filter_button.grid(row=1, column=2, padx=(4, 8), pady=(4, 0))
+        ttk.Button(
+            filterrahmen, text="Filter zurücksetzen", command=self.filter_zuruecksetzen
+        ).grid(row=1, column=3, sticky="e", pady=(4, 0))
+        self.erweiterte_filter = ttk.Frame(filterrahmen, style="CardBody.TFrame")
+        for spalte, bezeichnung in enumerate(("Stufe", "Status", "Beitragsart")):
+            self._filterfeld_erstellen(self.erweiterte_filter, bezeichnung, spalte)
+            self.erweiterte_filter.columnconfigure(spalte, weight=1)
+        self.erweiterte_filter.grid(
+            row=2, column=0, columnspan=4, sticky="ew", pady=(8, 0)
+        )
+        self.erweiterte_filter.grid_remove()
 
-        rahmen = ttk.Frame(self)
-        rahmen.pack(fill="both", expand=True, padx=12, pady=8)
+        zusammenfassung = ttk.LabelFrame(
+            hauptbereich, text="Abgleichübersicht", style="Card.TLabelframe", padding=(12, 8)
+        )
+        zusammenfassung.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            zusammenfassung,
+            text="Status aktiver NaMi-Mitglieder nach dem letzten erfolgreichen Abgleich",
+            style="Subtitle.TLabel",
+        ).pack(anchor="w", pady=(0, 6))
+        kennzahlen = ttk.Frame(zusammenfassung, style="App.TFrame")
+        kennzahlen.pack(fill="x")
+        self.zusammenfassung_werte = {}
+        for status in EASY_STATUS_KENNZAHLEN:
+            kachel = ttk.Frame(kennzahlen, style="Metric.TFrame", padding=(10, 5))
+            kachel.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            ttk.Label(
+                kachel, text=status.value, style="MetricLabel.TLabel",
+                wraplength=150, justify="left",
+            ).pack(anchor="w")
+            variable = tk.StringVar(value="—")
+            ttk.Label(kachel, textvariable=variable, style="MetricValue.TLabel").pack(anchor="w")
+            self.zusammenfassung_werte[status] = variable
+        self.abweichungen_check = ttk.Checkbutton(
+            zusammenfassung, text="Nur Abweichungen",
+            variable=self.nur_abweichungen, command=self.anzeigen, state="disabled",
+        )
+        self.abweichungen_check.pack(anchor="e", pady=(5, 0))
+
+        inhalt = ttk.Panedwindow(hauptbereich, orient="horizontal")
+        inhalt.pack(fill="both", expand=True, pady=(0, 10))
+        listenbereich = ttk.Frame(inhalt, style="App.TFrame", padding=(0, 0, 8, 0))
+        details = ttk.LabelFrame(
+            inhalt, text="Mitgliederdetails", style="Card.TLabelframe", padding=(12, 8), width=330
+        )
+        inhalt.add(listenbereich, weight=3)
+        inhalt.add(details, weight=2)
+
+        self.liste_meldung = tk.StringVar(value="Noch keine Mitglieder geladen.")
+        ttk.Label(
+            listenbereich, textvariable=self.liste_meldung, style="Subtitle.TLabel"
+        ).pack(anchor="w", pady=(0, 4))
+        ttk.Label(
+            listenbereich,
+            text="NaMi-Spalten zeigen abgerufene Mitgliedsdaten. easyVerein-Status zeigt nur "
+                 "den Abgleich über „DPSG Mitglieds-Nr.“ – keine easyVerein-Personendaten.",
+            style="Subtitle.TLabel", wraplength=900,
+        ).pack(anchor="w", pady=(0, 6))
+        self.notebook = ttk.Notebook(listenbereich)
+        self.notebook.pack(fill="both", expand=True)
+        mitglieder_tab = ttk.Frame(self.notebook)
+        nicht_zugeordnet_tab = ttk.Frame(self.notebook)
+        self.notebook.add(mitglieder_tab, text="Mitglieder")
+        self.notebook.add(nicht_zugeordnet_tab, text="Feldzuordnungen ohne Mitglied (0)")
+
+        tabellenrahmen = ttk.Frame(mitglieder_tab, style="App.TFrame")
+        tabellenrahmen.pack(fill="both", expand=True)
+        tabellenrahmen.rowconfigure(0, weight=1)
+        tabellenrahmen.columnconfigure(0, weight=1)
         spalten = ("nummer", "vorname", "nachname", "geburt", "beitrag", "stufe", "easyverein")
-        self.tabelle = ttk.Treeview(rahmen, columns=spalten, show="headings")
+        self.spalten_titel = dict(zip(
+            spalten,
+            ("NaMi-Nr.", "NaMi-Vorname", "NaMi-Nachname", "NaMi-Geburtsdatum",
+             "NaMi-Beitragsart", "NaMi-Stufe(n)", "easyVerein-Status"),
+        ))
+        self.tabelle = ttk.Treeview(
+            tabellenrahmen, columns=spalten, show="headings", selectmode="browse"
+        )
         self.tabelle.bind("<Control-c>", self.zelle_kopieren)
         self.tabelle.bind("<Control-C>", self.zelle_kopieren)
-        for spalte, titel in zip(spalten, ("Mitgliedsnummer", "Vorname", "Nachname",
-                                           "Geburtsdatum", "Beitragsart", "Stufe", "easyVerein")):
-            self.tabelle.heading(spalte, text=titel)
-            self.tabelle.column(spalte, width=140, minwidth=80)
-        self.tabelle.column("easyverein", width=210, minwidth=140)
-        leiste = ttk.Scrollbar(rahmen, orient="vertical", command=self.tabelle.yview)
-        self.tabelle.configure(yscrollcommand=leiste.set)
-        self.tabelle.pack(side="left", fill="both", expand=True)
-        leiste.pack(side="right", fill="y")
-        self.meldung = tk.StringVar(value="Bitte anmelden und Mitglieder laden.")
-        ttk.Label(self, textvariable=self.meldung).pack(anchor="w", padx=12, pady=5)
+        self.tabelle.bind("<<TreeviewSelect>>", self.auswahl_aktualisieren)
+        self.tabelle.bind("<Button-3>", self.kontextmenue_zeigen)
+        for spalte, titel in self.spalten_titel.items():
+            self.tabelle.heading(
+                spalte, text=titel, command=lambda key=spalte: self.tabelle_sortieren(key)
+            )
+            self.tabelle.column(spalte, width=120, minwidth=80, stretch=True)
+        self.tabelle.column("nummer", width=105)
+        self.tabelle.column("easyverein", width=260, minwidth=220)
+        self.tabelle.grid(row=0, column=0, sticky="nsew")
+        tabelle_y = ttk.Scrollbar(tabellenrahmen, orient="vertical", command=self.tabelle.yview)
+        tabelle_x = ttk.Scrollbar(tabellenrahmen, orient="horizontal", command=self.tabelle.xview)
+        self.tabelle.configure(yscrollcommand=tabelle_y.set, xscrollcommand=tabelle_x.set)
+        tabelle_y.grid(row=0, column=1, sticky="ns")
+        tabelle_x.grid(row=1, column=0, sticky="ew")
+        self._tabellenfarben_setzen(self.tabelle)
+
+        nicht_zugeordnet_tab.columnconfigure(0, weight=1)
+        nicht_zugeordnet_tab.rowconfigure(1, weight=1)
+        ttk.Label(
+            nicht_zugeordnet_tab,
+            text="Diese Feldwerte haben keine lesbare Mitgliedsreferenz und sind keine bestätigten Mitgliedschaften.",
+            style="Subtitle.TLabel", wraplength=700,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=8)
+        self.unzugeordnet_tabelle = ttk.Treeview(
+            nicht_zugeordnet_tab, columns=("id", "nummer"), show="headings", selectmode="browse"
+        )
+        self.unzugeordnet_tabelle.heading("id", text="Feldzuordnungs-ID")
+        self.unzugeordnet_tabelle.heading("nummer", text="DPSG-Mitgliedsnummer")
+        self.unzugeordnet_tabelle.column("id", width=170, minwidth=100)
+        self.unzugeordnet_tabelle.column("nummer", width=220, minwidth=140)
+        self.unzugeordnet_tabelle.grid(row=1, column=0, sticky="nsew", padx=(8, 0), pady=(0, 8))
+        unzugeordnet_y = ttk.Scrollbar(
+            nicht_zugeordnet_tab, orient="vertical", command=self.unzugeordnet_tabelle.yview
+        )
+        self.unzugeordnet_tabelle.configure(yscrollcommand=unzugeordnet_y.set)
+        unzugeordnet_y.grid(row=1, column=1, sticky="ns", padx=(0, 8), pady=(0, 8))
+        self._tabellenfarben_setzen(self.unzugeordnet_tabelle)
+        self._unzugeordnete_anzeigen()
+
+        detail_canvas = tk.Canvas(details, background="#FFFFFF", highlightthickness=0)
+        detail_scrollbar = ttk.Scrollbar(details, orient="vertical", command=detail_canvas.yview)
+        detail_canvas.configure(yscrollcommand=detail_scrollbar.set)
+        detail_canvas.pack(side="left", fill="both", expand=True)
+        detail_scrollbar.pack(side="right", fill="y")
+        detail_inhalt = ttk.Frame(detail_canvas, style="App.TFrame", padding=(1, 1, 8, 1))
+        detail_fenster = detail_canvas.create_window((0, 0), window=detail_inhalt, anchor="nw")
+        detail_inhalt.bind(
+            "<Configure>",
+            lambda _event: detail_canvas.configure(scrollregion=detail_canvas.bbox("all")),
+        )
+        detail_canvas.bind(
+            "<Configure>",
+            lambda event: detail_canvas.itemconfigure(detail_fenster, width=event.width),
+        )
+        self.detail_werte = {}
+        self.detail_leer = ttk.Label(
+            detail_inhalt,
+            text="Wählen Sie ein Mitglied aus der Liste aus, um NaMi-Daten und den "
+                 "easyVerein-Abgleich zu sehen.",
+            style="Subtitle.TLabel", wraplength=280, justify="left",
+        )
+        self.detail_leer.pack(anchor="w", fill="x", pady=(8, 0))
+        self.detail_nami = ttk.LabelFrame(
+            detail_inhalt, text="NaMi-Daten (abgerufen)", style="Card.TLabelframe", padding=(10, 8)
+        )
+        nami_details = self.detail_nami
+        nami_felder = (
+            ("DPSG-Mitgliedsnummer", "nummer"),
+            ("Vorname", "vorname"),
+            ("Nachname", "nachname"),
+            ("Geburtsdatum", "geburtsdatum"),
+            ("Beitragsart", "beitragsart"),
+            ("NaMi-Stufe", "stufe"),
+            ("Aktive Stufen", "aktive_stufen"),
+            ("Aktive Leitungstätigkeit", "leiter"),
+            ("Mitgliedsstatus", "status"),
+            ("Eintrittsdatum", "eintrittsdatum"),
+            ("Straße und Hausnummer", "strasse"),
+            ("Postleitzahl", "plz"),
+            ("Ort", "ort"),
+        )
+        for zeile, (titel, key) in enumerate(nami_felder):
+            self._detailfeld_hinzufuegen(nami_details, zeile, titel, key)
+        self.detail_easy = ttk.LabelFrame(
+            detail_inhalt, text="easyVerein (nur Abgleich)", style="Card.TLabelframe",
+            padding=(10, 8),
+        )
+        easy_details = self.detail_easy
+        easy_details.pack(fill="x", pady=(0, 8))
+        ttk.Label(
+            easy_details,
+            text="Zeigt nur den Abgleich anhand des Felds „DPSG Mitglieds-Nr.“. "
+                 "Es werden keine easyVerein-Personendaten angezeigt.",
+            style="Subtitle.TLabel", wraplength=290, justify="left",
+        ).pack(anchor="w", pady=(0, 6))
+        easy_status_detail = ttk.Frame(easy_details, style="App.TFrame")
+        easy_status_detail.pack(fill="x")
+        self._detailfeld_hinzufuegen(easy_status_detail, 0, "Abgleichstatus", "easyverein")
+        self._details_leeren()
+
+        fuss = ttk.Frame(hauptbereich, style="App.TFrame")
+        fuss.pack(fill="x")
+        self.meldung = tk.StringVar(value="Bitte NaMi-Zugangsdaten speichern und Mitglieder laden.")
+        self.meldung_label = ttk.Label(fuss, textvariable=self.meldung, style="Status.Neutral.TLabel")
+        self.meldung_label.pack(side="left", anchor="w", fill="x", expand=True)
+        self.progressbar = ttk.Progressbar(fuss, mode="indeterminate", length=180)
+        self.progressbar.pack(side="right", padx=(12, 0))
+        self.progressbar.stop()
         self.protocol("WM_DELETE_WINDOW", self.schliessen)
         (self.laden if nami_gespeichert else self.zugangsdaten_button).focus_set()
         self.after(100, self.ergebnis_pruefen)
         self.after(100, self.easy_ergebnis_pruefen)
+
+    def _filterfeld_erstellen(self, rahmen, bezeichnung, spalte):
+        sichtbare_namen = {
+            "Name": "NaMi-Name",
+            "Stufe": "NaMi-Stufe(n)",
+            "Status": "NaMi-Status",
+            "Beitragsart": "NaMi-Beitragsart",
+        }
+        ttk.Label(
+            rahmen, text=sichtbare_namen.get(bezeichnung, bezeichnung),
+            style="FieldLabel.TLabel",
+        ).grid(
+            row=0, column=spalte, padx=(0, 10), sticky="w"
+        )
+        variable = tk.StringVar()
+        self.filter[bezeichnung] = variable
+        if bezeichnung == "Name":
+            feld = ttk.Entry(rahmen, textvariable=variable)
+        else:
+            feld = ttk.Combobox(rahmen, textvariable=variable, state="readonly")
+            if bezeichnung in ("Stufe", "Status", "Beitragsart"):
+                setattr(self, f"auswahl_{bezeichnung}", feld)
+            if bezeichnung == "easyVerein-Status":
+                feld.configure(width=34)
+                feld["values"] = ("Alle", *(status.value for status in EasyVereinStatus))
+            else:
+                feld["values"] = ("Alle",)
+            variable.set("Alle")
+        feld.grid(row=1, column=spalte, padx=(0, 10), pady=(4, 0), sticky="ew")
+        variable.trace_add("write", self.anzeigen)
+        if bezeichnung in ("Stufe", "Status", "Beitragsart"):
+            variable.trace_add("write", self._filterstatus_aktualisieren)
+        return feld
+
+    def _filterstatus_aktualisieren(self, *_):
+        aktive_filter = sum(
+            bool(self.filter[name].get()) and self.filter[name].get() != "Alle"
+            for name in ("Stufe", "Status", "Beitragsart")
+        )
+        text = "Weitere Filter"
+        if aktive_filter:
+            text += f" ({aktive_filter} aktiv)"
+        text += " ausblenden ▾" if self._erweiterte_filter_sichtbar else " anzeigen ▸"
+        self.weitere_filter_button.configure(text=text)
+
+    def _weitere_filter_umschalten(self):
+        self._erweiterte_filter_sichtbar = not self._erweiterte_filter_sichtbar
+        if self._erweiterte_filter_sichtbar:
+            self.erweiterte_filter.grid()
+        else:
+            self.erweiterte_filter.grid_remove()
+        self._filterstatus_aktualisieren()
+
+    def _design_einrichten(self):
+        self.configure(background="#F3F6FA")
+        self.style = ttk.Style(self)
+        self.style.theme_use("clam")
+        self.style.configure("App.TFrame", background="#F3F6FA")
+        self.style.configure("TFrame", background="#F3F6FA")
+        self.style.configure("TLabel", background="#F3F6FA", foreground="#1F2937",
+                             font=("Segoe UI", 9))
+        self.style.configure("Title.TLabel", background="#F3F6FA", foreground="#172B4D",
+                             font=("Segoe UI", 20, "bold"))
+        self.style.configure("Subtitle.TLabel", background="#F3F6FA", foreground="#596579",
+                             font=("Segoe UI", 9))
+        self.style.configure("FieldLabel.TLabel", background="#FFFFFF", foreground="#596579",
+                             font=("Segoe UI", 8, "bold"))
+        self.style.configure("DetailValue.TLabel", background="#FFFFFF", foreground="#172B4D",
+                             font=("Segoe UI", 10))
+        self.style.configure("Card.TLabelframe", background="#FFFFFF", bordercolor="#D8E0EA",
+                             relief="solid", borderwidth=1)
+        self.style.configure("Card.TLabelframe.Label", background="#FFFFFF", foreground="#172B4D",
+                             font=("Segoe UI", 10, "bold"))
+        self.style.configure("Primary.Card.TLabelframe", bordercolor="#1769AA", borderwidth=2)
+        self.style.configure("Primary.Card.TLabelframe.Label", foreground="#1769AA")
+        self.style.configure("CardBody.TFrame", background="#FFFFFF")
+        self.style.configure(
+            "TButton", padding=(10, 6), font=("Segoe UI", 9),
+            focuscolor="#1769AA", focusthickness=2,
+        )
+        self.style.configure("Accent.TButton", background="#1769AA", foreground="#FFFFFF",
+                             padding=(11, 6), font=("Segoe UI", 9, "bold"))
+        self.style.map("Accent.TButton",
+                       background=[("disabled", "#D5DCE5"), ("active", "#0F5288")],
+                       foreground=[("disabled", "#7B8794"), ("!disabled", "#FFFFFF")])
+        self.style.configure(
+            "TEntry", padding=5, bordercolor="#98A2B3",
+            lightcolor="#98A2B3", darkcolor="#98A2B3",
+        )
+        self.style.map(
+            "TEntry",
+            bordercolor=[("focus", "#1769AA")],
+            lightcolor=[("focus", "#1769AA")],
+            darkcolor=[("focus", "#1769AA")],
+        )
+        self.style.configure(
+            "TCombobox", padding=4, bordercolor="#98A2B3",
+            lightcolor="#98A2B3", darkcolor="#98A2B3",
+        )
+        self.style.map(
+            "TCombobox",
+            bordercolor=[("focus", "#1769AA")],
+            lightcolor=[("focus", "#1769AA")],
+            darkcolor=[("focus", "#1769AA")],
+        )
+        self.style.configure("TNotebook", background="#F3F6FA", borderwidth=0)
+        self.style.configure("TNotebook.Tab", padding=(12, 7), font=("Segoe UI", 9, "bold"))
+        self.style.map(
+            "TNotebook.Tab",
+            padding=[("selected", (14, 9)), ("!selected", (12, 7))],
+            font=[("selected", ("Segoe UI", 10, "bold"))],
+            background=[("selected", "#FFFFFF"), ("!selected", "#E7EDF5")],
+            foreground=[("selected", "#172B4D"), ("!selected", "#596579")],
+        )
+        self.style.configure("Metric.TFrame", background="#EEF3F8")
+        self.style.configure("MetricLabel.TLabel", background="#EEF3F8", foreground="#596579",
+                             font=("Segoe UI", 8, "bold"))
+        self.style.configure("MetricValue.TLabel", background="#EEF3F8", foreground="#172B4D",
+                             font=("Segoe UI", 15, "bold"))
+        self.style.configure("Status.Neutral.TLabel", background="#FFFFFF", foreground="#596579")
+        self.style.configure("Status.Pending.TLabel", background="#FFFFFF", foreground="#8A4B0F")
+        self.style.configure("Status.Success.TLabel", background="#FFFFFF", foreground="#067647")
+        self.style.configure("Status.Error.TLabel", background="#FFFFFF", foreground="#B42318")
+        self.style.configure("Treeview", rowheight=28, background="#FFFFFF",
+                             fieldbackground="#FFFFFF", foreground="#1F2937",
+                             font=("Segoe UI", 9))
+        self.style.configure("Treeview.Heading", background="#E7EDF5", foreground="#344054",
+                             font=("Segoe UI", 9, "bold"), padding=(7, 7))
+        self.style.map("Treeview", background=[("selected", "#1769AA")],
+                       foreground=[("selected", "#FFFFFF")])
+        self.style.map("Treeview.Heading", background=[("active", "#D6E5F3")])
+        self.style.configure("Horizontal.TProgressbar", troughcolor="#E7EDF5",
+                             background="#1769AA")
+
+    @staticmethod
+    def _tabellenfarben_setzen(tabelle):
+        tabelle.tag_configure(
+            EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value, foreground="#067647"
+        )
+        for status in EASY_STATUS_ABWEICHUNGEN:
+            farbe = ("#B42318" if status in (
+                EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN,
+                EasyVereinStatus.MITGLIEDSNUMMER_FEHLT,
+            ) else "#8A4B0F")
+            tabelle.tag_configure(status.value, foreground=farbe)
+        tabelle.tag_configure(EasyVereinStatus.NOCH_NICHT_GEPRUEFT.value, foreground="#667085")
+        tabelle.tag_configure(EasyVereinStatus.NICHT_ABGEGLICHEN_INAKTIV.value, foreground="#667085")
+
+    def _details_leeren(self):
+        for variable in self.detail_werte.values():
+            variable.set("—")
+        if hasattr(self, "detail_nami"):
+            self.detail_nami.pack_forget()
+            self.detail_easy.pack_forget()
+            self.detail_leer.pack(anchor="w", fill="x", pady=(8, 0))
+
+    def _detailfeld_hinzufuegen(self, rahmen, zeile, titel, key):
+        ttk.Label(rahmen, text=titel, style="FieldLabel.TLabel").grid(
+            row=zeile * 2, column=0, sticky="w", pady=(5 if zeile else 0, 0)
+        )
+        variable = tk.StringVar(value="—")
+        ttk.Label(
+            rahmen, textvariable=variable, style="DetailValue.TLabel",
+            wraplength=260, justify="left",
+        ).grid(row=zeile * 2 + 1, column=0, sticky="w", pady=(0, 3))
+        self.detail_werte[key] = variable
+
+    def _easy_status_fuer(self, mitglied):
+        if mitglied.status.casefold() != "aktiv":
+            return EasyVereinStatus.NICHT_ABGEGLICHEN_INAKTIV.value
+        if not mitglied.nummer:
+            return EasyVereinStatus.MITGLIEDSNUMMER_FEHLT.value
+        if not self.easy_abgeglichen:
+            return EasyVereinStatus.NOCH_NICHT_GEPRUEFT.value
+        return self.easy_status.get(
+            mitglied.nummer, EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
+        )
+
+    def _details_aktualisieren(self, mitglied):
+        self.detail_leer.pack_forget()
+        self.detail_nami.pack(fill="x", pady=(0, 8))
+        self.detail_easy.pack(fill="x", pady=(0, 8))
+        datum = lambda wert: wert.strftime("%d.%m.%Y") if wert else "—"
+        werte = {
+            "nummer": mitglied.nummer,
+            "vorname": mitglied.vorname,
+            "nachname": mitglied.nachname,
+            "geburtsdatum": datum(mitglied.geburtsdatum),
+            "beitragsart": mitglied.beitragsart,
+            "stufe": mitglied.stufe,
+            "aktive_stufen": ", ".join(mitglied.aktive_stufen),
+            "leiter": "Ja" if mitglied.leiter else "Nein",
+            "status": mitglied.status,
+            "eintrittsdatum": datum(mitglied.eintrittsdatum),
+            "strasse": mitglied.strasse,
+            "plz": mitglied.plz,
+            "ort": mitglied.ort,
+            "easyverein": self._easy_status_fuer(mitglied),
+        }
+        for key, variable in self.detail_werte.items():
+            variable.set(werte[key] or "—")
+
+    def auswahl_aktualisieren(self, _event=None):
+        auswahl = self.tabelle.selection()
+        if not auswahl or auswahl[0] not in self.tabellen_mitglieder:
+            self._details_leeren()
+            return
+        self._details_aktualisieren(self.tabellen_mitglieder[auswahl[0]])
+
+    def tabelle_sortieren(self, spalte):
+        absteigend = self.sortierungen.get(spalte, False)
+
+        def sortierwert(element):
+            mitglied = self.tabellen_mitglieder[element]
+            if spalte == "nummer":
+                wert = mitglied.nummer
+            elif spalte == "vorname":
+                wert = mitglied.vorname
+            elif spalte == "nachname":
+                wert = mitglied.nachname
+            elif spalte == "geburt":
+                wert = mitglied.geburtsdatum
+                return wert is None, wert or date.min
+            elif spalte == "beitrag":
+                wert = mitglied.beitragsart
+            elif spalte == "stufe":
+                wert = ", ".join(stufen(mitglied))
+            else:
+                wert = self._easy_status_fuer(mitglied)
+            return str(wert).casefold()
+
+        zeilen = sorted(self.tabelle.get_children(""), key=sortierwert, reverse=absteigend)
+        for index, zeile in enumerate(zeilen):
+            self.tabelle.move(zeile, "", index)
+        self.sortierungen[spalte] = not absteigend
+        for key, titel in self.spalten_titel.items():
+            pfeil = (" ↓" if absteigend else " ↑") if key == spalte else ""
+            self.tabelle.heading(key, text=titel + pfeil)
+
+    def filter_zuruecksetzen(self):
+        self.filter["Name"].set("")
+        for name in ("Stufe", "Status", "Beitragsart", "easyVerein-Status"):
+            self.filter[name].set("Alle")
+        self.nur_abweichungen.set(False)
+        self.anzeigen()
+
+    def zusammenfassung_aktualisieren(self):
+        if not self.easy_abgeglichen:
+            for variable in self.zusammenfassung_werte.values():
+                variable.set("—")
+            self.abweichungen_check.configure(state="disabled")
+            self.nur_abweichungen.set(False)
+            self.filter["easyVerein-Status"].set("Alle")
+            return
+        zaehler = Counter(
+            self._easy_status_fuer(mitglied)
+            for mitglied in self.mitglieder
+            if mitglied.status.casefold() == "aktiv"
+        )
+        for status, variable in self.zusammenfassung_werte.items():
+            variable.set(str(zaehler.get(status, 0)))
+        self.abweichungen_check.configure(state="normal")
+
+    def _unzugeordnete_anzeigen(self):
+        self.unzugeordnet_tabelle.delete(*self.unzugeordnet_tabelle.get_children())
+        for feld in self.easy_unzugeordnet:
+            self.unzugeordnet_tabelle.insert(
+                "", "end",
+                values=(feld.id, feld.nummer or "(keine Nummer)"),
+            )
+        anzahl = len(self.easy_unzugeordnet)
+        self.notebook.tab(
+            1, text=f"Feldzuordnungen ohne Mitglied ({anzahl})"
+        )
+
+    def _ladevorgang_starten(self, meldung):
+        self.laeuft = True
+        self.meldung.set(meldung)
+        self.meldung_label.configure(style="Status.Pending.TLabel")
+        if meldung.startswith("NaMi"):
+            self.liste_meldung.set("NaMi-Mitglieder werden geladen …")
+        elif meldung.startswith("easyVerein"):
+            self.liste_meldung.set(
+                "easyVerein-Abgleich läuft … Die NaMi-Mitgliedsdaten bleiben unverändert."
+            )
+        self.progressbar.start(12)
+
+    def _ladevorgang_beenden(self):
+        self.progressbar.stop()
+        self.laeuft = False
+
+    def kontextmenue_zeigen(self, event):
+        zeile = self.tabelle.identify_row(event.y)
+        spalte = self.tabelle.identify_column(event.x)
+        if not zeile or not spalte:
+            return "break"
+        self.tabelle.selection_set(zeile)
+        self.tabelle.focus(zeile)
+        self._kopierposition = (event.x, event.y)
+        menue = tk.Menu(self, tearoff=False)
+        menue.add_command(label="Zelle kopieren", command=self.zelle_kopieren)
+        menue.add_command(label="Markierte Zeile kopieren", command=self.zeile_kopieren)
+        menue.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def zeile_kopieren(self):
+        auswahl = self.tabelle.selection()
+        if not auswahl or auswahl[0] not in self.tabellen_mitglieder:
+            self.meldung.set("Zum Kopieren zuerst eine Mitgliedszeile markieren.")
+            return
+        werte = self.tabelle.item(auswahl[0], "values")
+        self._zwischenablage_befuellen("\t".join(werte), "Zeile in die Zwischenablage kopiert.")
 
     def zugangsdaten_eingeben(self):
         nummer = simpledialog.askstring("NaMi-Anmeldung", "Mitgliedsnummer eingeben:", parent=self)
@@ -139,13 +681,19 @@ class Anwendung(tk.Tk):
                                  f"werden ({type(fehler).__name__}).")
             return
         self.mitglieder = []
+        self.nami_geladen = False
         self.easy_status = {}
         self.easy_unzugeordnet = ()
+        self.easy_abgeglichen = False
+        self._unzugeordnete_anzeigen()
+        self.zusammenfassung_aktualisieren()
+        self._details_leeren()
         self.abgleich_button.configure(state="disabled")
-        self.vorschau_button.configure(state="disabled")
         self.anzeigen()
         self.zugangsdaten_status.set("Zugangsdaten gespeichert; Gültigkeit nicht geprüft.")
-        messagebox.showinfo("NaMi-Anmeldung", "Die Zugangsdaten wurden in Windows gespeichert.")
+        self.zugangsdaten_status_label.configure(style="Status.Pending.TLabel")
+        self.meldung.set("NaMi-Zugangsdaten gespeichert; Gültigkeit nicht geprüft.")
+        self.meldung_label.configure(style="Status.Neutral.TLabel")
 
     def starten(self):
         try:
@@ -159,16 +707,21 @@ class Anwendung(tk.Tk):
             return
         nummer, passwort = zugangsdaten
         self.mitglieder = []
+        self.nami_geladen = False
         self.easy_status = {}
         self.easy_unzugeordnet = ()
+        self.easy_abgeglichen = False
+        self._unzugeordnete_anzeigen()
+        self.zusammenfassung_aktualisieren()
+        self._details_leeren()
         self.anzeigen()
-        self.laeuft = True
         self.laden.configure(state="disabled")
         self.zugangsdaten_button.configure(state="disabled")
         self.abgleich_button.configure(state="disabled")
-        self.vorschau_button.configure(state="disabled")
         self.schluessel_button.configure(state="disabled")
-        self.meldung.set("Mitglieder werden geladen …")
+        self.zugangsdaten_status.set("NaMi lädt Mitglieder …")
+        self.zugangsdaten_status_label.configure(style="Status.Pending.TLabel")
+        self._ladevorgang_starten("NaMi lädt Mitglieder …")
         threading.Thread(target=self.laden_im_hintergrund, args=(nummer, passwort),
                          daemon=True).start()
 
@@ -187,13 +740,19 @@ class Anwendung(tk.Tk):
         except queue.Empty:
             self.after(100, self.ergebnis_pruefen)
             return
-        self.laeuft = False
+        self._ladevorgang_beenden()
         self.laden.configure(state="normal")
         self.zugangsdaten_button.configure(state="normal")
         self.schluessel_button.configure(state="normal")
-        self.vorschau_button.configure(state="normal" if not fehler and mitglieder else "disabled")
         if fehler:
+            self.nami_geladen = False
+            self.liste_meldung.set("NaMi-Abruf fehlgeschlagen; es wurden keine Mitglieder geladen.")
+            self.zugangsdaten_status.set("NaMi-Abruf fehlgeschlagen.")
+            self.zugangsdaten_status_label.configure(style="Status.Error.TLabel")
             self.meldung.set("Mitglieder konnten nicht geladen werden.")
+            self.meldung_label.configure(style="Status.Error.TLabel")
+            self.easy_abgeglichen = False
+            self.zusammenfassung_aktualisieren()
             if fehler.startswith("ValidationError\n"):
                 messagebox.showerror("NaMi-Validierungsfehler",
                                      f"{fehler}\n\nDie Antwort von NaMi konnte nicht verarbeitet werden.")
@@ -202,6 +761,11 @@ class Anwendung(tk.Tk):
                                      "Bitte Zugangsdaten, Verbindung und Berechtigungen prüfen.")
         else:
             self.mitglieder = mitglieder
+            self.nami_geladen = True
+            self.zugangsdaten_status.set(f"Mitglieder geladen: {len(mitglieder)}")
+            self.zugangsdaten_status_label.configure(style="Status.Success.TLabel")
+            self.meldung.set(f"NaMi-Abruf abgeschlossen · {len(mitglieder)} Mitglieder geladen.")
+            self.meldung_label.configure(style="Status.Success.TLabel")
             self.abgleich_button.configure(state="normal" if mitglieder else "disabled")
             for name, attribut in (("Stufe", "stufe"), ("Status", "status"),
                                    ("Beitragsart", "beitragsart")):
@@ -212,6 +776,8 @@ class Anwendung(tk.Tk):
                 aktiv = next((w for w in werte if w.casefold() == "aktiv"), None)
                 self.filter[name].set((aktiv or "Aktiv") if name == "Status" else "Alle")
             self.anzeigen()
+            self._unzugeordnete_anzeigen()
+            self.zusammenfassung_aktualisieren()
         self.after(100, self.ergebnis_pruefen)
 
     def schluessel_eingeben(self):
@@ -230,9 +796,15 @@ class Anwendung(tk.Tk):
             return
         self.easy_status = {}
         self.easy_unzugeordnet = ()
+        self.easy_abgeglichen = False
+        self.nur_abweichungen.set(False)
+        self._unzugeordnete_anzeigen()
+        self.zusammenfassung_aktualisieren()
         self.anzeigen()
         self.schluessel_status.set("Schlüssel gespeichert; Gültigkeit nicht geprüft.")
-        messagebox.showinfo("easyVerein", "Der API-Schlüssel wurde in Windows gespeichert.")
+        self.schluessel_status_label.configure(style="Status.Pending.TLabel")
+        self.meldung.set("easyVerein-API-Schlüssel gespeichert; Gültigkeit nicht geprüft.")
+        self.meldung_label.configure(style="Status.Neutral.TLabel")
 
     def abgleichen(self):
         try:
@@ -246,14 +818,18 @@ class Anwendung(tk.Tk):
             return
         self.easy_status = {}
         self.easy_unzugeordnet = ()
+        self.easy_abgeglichen = False
+        self.nur_abweichungen.set(False)
+        self._unzugeordnete_anzeigen()
+        self.zusammenfassung_aktualisieren()
         self.anzeigen()
-        self.laeuft = True
         self.laden.configure(state="disabled")
         self.zugangsdaten_button.configure(state="disabled")
         self.abgleich_button.configure(state="disabled")
-        self.vorschau_button.configure(state="disabled")
         self.schluessel_button.configure(state="disabled")
-        self.meldung.set("easyVerein-Abgleich läuft …")
+        self.schluessel_status.set("easyVerein-Abgleich läuft …")
+        self.schluessel_status_label.configure(style="Status.Pending.TLabel")
+        self._ladevorgang_starten("easyVerein-Abgleich läuft …")
         threading.Thread(target=self.easy_im_hintergrund, args=(schluessel,), daemon=True).start()
 
     def easy_im_hintergrund(self, schluessel):
@@ -276,28 +852,47 @@ class Anwendung(tk.Tk):
         except queue.Empty:
             self.after(100, self.easy_ergebnis_pruefen)
             return
-        self.laeuft = False
+        self._ladevorgang_beenden()
         self.laden.configure(state="normal")
         self.zugangsdaten_button.configure(state="normal")
         self.schluessel_button.configure(state="normal")
         self.abgleich_button.configure(state="normal" if self.mitglieder else "disabled")
-        self.vorschau_button.configure(state="normal" if self.mitglieder else "disabled")
         if fehler:
+            self.easy_abgeglichen = False
+            self.zusammenfassung_aktualisieren()
+            self.easy_unzugeordnet = ()
+            self._unzugeordnete_anzeigen()
+            self.anzeigen()
             if http_status == 401:
                 self.schluessel_status.set("Schlüssel abgelehnt; bitte ersetzen.")
+            else:
+                self.schluessel_status.set("easyVerein-Abgleich fehlgeschlagen.")
+            self.schluessel_status_label.configure(style="Status.Error.TLabel")
             self.meldung.set("easyVerein-Abgleich fehlgeschlagen; Ergebnisse nicht verfügbar.")
+            self.meldung_label.configure(style="Status.Error.TLabel")
             messagebox.showerror("easyVerein", fehler)
         else:
+            self.easy_abgeglichen = True
             self.easy_status = {
-                m.nummer: ergebnis.status.get(m.nummer, "Nein")
+                m.nummer: ergebnis.status.get(
+                    m.nummer, EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
+                )
                 for m in self.mitglieder if m.status.casefold() == "aktiv" and m.nummer
             }
             self.easy_unzugeordnet = ergebnis.unzugeordnete_felder
+            self._unzugeordnete_anzeigen()
+            self.zusammenfassung_aktualisieren()
             if ergebnis.erneuerung_empfohlen:
                 self.schluessel_status.set("easyVerein empfiehlt, den Schlüssel zu erneuern.")
+                self.schluessel_status_label.configure(style="Status.Pending.TLabel")
             else:
                 self.schluessel_status.set("Schlüssel beim letzten Abgleich akzeptiert.")
+                self.schluessel_status_label.configure(style="Status.Success.TLabel")
+            aktive = sum(m.status.casefold() == "aktiv" for m in self.mitglieder)
+            self.meldung.set(f"easyVerein-Abgleich abgeschlossen · {aktive} aktive Mitglieder ausgewertet.")
+            self.meldung_label.configure(style="Status.Success.TLabel")
             self.anzeigen()
+            self.auswahl_aktualisieren()
             if ergebnis.erneuerung_empfohlen:
                 messagebox.showwarning(
                     "easyVerein",
@@ -307,67 +902,69 @@ class Anwendung(tk.Tk):
         self.after(100, self.easy_ergebnis_pruefen)
 
     def anzeigen(self, *_):
+        auswahl = self.tabelle.selection()
+        ausgewaehlt = self.tabellen_mitglieder.get(auswahl[0]) if auswahl else None
         werte = {name: "" if variable.get() == "Alle" else variable.get()
                  for name, variable in self.filter.items()}
         sichtbar = filtern(self.mitglieder, werte["Name"], werte["Stufe"],
                            werte["Status"], werte["Beitragsart"])
+        easy_status_filter = self.filter["easyVerein-Status"].get()
+        if easy_status_filter != "Alle":
+            sichtbar = [
+                m for m in sichtbar if self._easy_status_fuer(m) == easy_status_filter
+            ]
+        if self.nur_abweichungen.get() and self.easy_abgeglichen:
+            sichtbar = [
+                m for m in sichtbar if self._easy_status_fuer(m) in EASY_STATUS_ABWEICHUNGEN
+            ]
         self.tabelle.delete(*self.tabelle.get_children())
         self.tabellen_mitglieder.clear()
+        self._details_leeren()
         for m in sichtbar:
             datum = m.geburtsdatum.strftime("%d.%m.%Y") if m.geburtsdatum else ""
+            status = self._easy_status_fuer(m)
             zeile = self.tabelle.insert("", "end", values=(m.nummer, m.vorname, m.nachname,
-                                                            datum, m.beitragsart, ", ".join(stufen(m)),
-                                                            self.easy_status.get(m.nummer, "Nicht geprüft")
-                                                            if m.status.casefold() == "aktiv" else "Nicht geprüft"))
+                                                            datum, m.beitragsart, ", ".join(stufen(m)), status),
+                                         tags=(status,))
             self.tabellen_mitglieder[zeile] = m
-        filter_aktiv = bool(werte["Name"].strip() or werte["Stufe"]
-                            or werte["Status"] or werte["Beitragsart"])
-        if not filter_aktiv:
-            for feld in self.easy_unzugeordnet:
-                self.tabelle.insert("", "end", values=(
-                    feld.nummer or "(keine Nummer)", "", "", "", "", "",
-                    f"Ohne Mitglied (Zuord. {feld.id})",
-                ))
-        meldung = f"{len(sichtbar)} von {len(self.mitglieder)} Mitgliedern angezeigt."
-        if self.easy_unzugeordnet:
-            anzahl = len(self.easy_unzugeordnet)
-            meldung += (f" {anzahl} Feldzuordnung(en) ohne Mitglied "
-                        + ("wegen Filter ausgeblendet." if filter_aktiv else "zusätzlich angezeigt."))
-        self.meldung.set(meldung)
+            if m is ausgewaehlt:
+                self.tabelle.selection_set(zeile)
+                self.tabelle.focus(zeile)
+                self._details_aktualisieren(m)
+        if not self.mitglieder:
+            self.liste_meldung.set(
+                "NaMi hat keine Mitglieder zurückgegeben."
+                if self.nami_geladen
+                else "Noch keine Mitglieder geladen. Laden Sie zuerst die Daten aus NaMi."
+            )
+        elif not sichtbar:
+            self.liste_meldung.set("Keine Mitglieder entsprechen den gesetzten Filtern.")
+        else:
+            self.liste_meldung.set(
+                f"{len(sichtbar)} von {len(self.mitglieder)} Mitgliedern angezeigt."
+            )
 
-    def uebertragungsvorschau(self):
-        auswahl = self.tabelle.selection()
-        if len(auswahl) != 1 or auswahl[0] not in self.tabellen_mitglieder:
-            messagebox.showwarning("Übertragungsvorschau", "Bitte genau ein NaMi-Mitglied auswählen.")
+    def _zwischenablage_befuellen(self, text, bestaetigung):
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+        except tk.TclError:
+            self.meldung.set("Der Inhalt konnte nicht in die Zwischenablage kopiert werden.")
+            self.meldung_label.configure(style="Status.Error.TLabel")
+            messagebox.showerror("Kopieren", "Der Inhalt konnte nicht in die Zwischenablage kopiert werden.")
             return
-        mitglied = self.tabellen_mitglieder[auswahl[0]]
-        def datum(wert):
-            return wert.strftime("%d.%m.%Y") if wert else "(fehlt)"
-        status = self.easy_status.get(mitglied.nummer, "Nicht geprüft")
-        werte = (
-            ("DPSG-Mitgliedsnummer", mitglied.nummer),
-            ("Vorname", mitglied.vorname),
-            ("Nachname", mitglied.nachname),
-            ("Geburtsdatum", datum(mitglied.geburtsdatum)),
-            ("Eintrittsdatum", datum(mitglied.eintrittsdatum)),
-            ("Stufen aus aktiven Tätigkeiten", ", ".join(mitglied.aktive_stufen)),
-            ("Straße und Hausnummer", mitglied.strasse),
-            ("Postleitzahl", mitglied.plz),
-            ("Ort", mitglied.ort),
-            ("NaMi-Status", mitglied.status),
-            ("easyVerein-Abgleich", status),
-        )
-        text = "\n".join(f"{name}: {wert or '(fehlt)'}" for name, wert in werte)
-        messagebox.showinfo(
-            "Übertragungsvorschau – nur lesend",
-            f"{text}\n\nDie Übertragung ist noch nicht verfügbar; es werden keine Daten verändert. "
-            "Der bisherige easyVerein-Abgleich berücksichtigt nur aktive Mitgliedschaften.",
-        )
+        self.meldung.set(bestaetigung)
+        self.meldung_label.configure(style="Status.Success.TLabel")
 
-    def zelle_kopieren(self, _event):
-        x, y = self.tabelle.winfo_pointerxy()
-        x -= self.tabelle.winfo_rootx()
-        y -= self.tabelle.winfo_rooty()
+    def zelle_kopieren(self, _event=None):
+        position = getattr(self, "_kopierposition", None)
+        if position is None:
+            x, y = self.tabelle.winfo_pointerxy()
+            x -= self.tabelle.winfo_rootx()
+            y -= self.tabelle.winfo_rooty()
+        else:
+            x, y = position
+            self._kopierposition = None
         zeile = self.tabelle.identify_row(y)
         spalte = self.tabelle.identify_column(x)
         if (self.tabelle.identify_region(x, y) != "cell"
@@ -375,19 +972,14 @@ class Anwendung(tk.Tk):
             self.meldung.set("Zum Kopieren die Maus über eine Zelle der markierten Zeile halten.")
             return "break"
         wert = self.tabelle.set(zeile, spalte)
-        try:
-            self.clipboard_clear()
-            self.clipboard_append(wert)
-        except tk.TclError:
-            messagebox.showerror("Kopieren", "Die Zelle konnte nicht in die Zwischenablage kopiert werden.")
-            return "break"
-        self.meldung.set("Zellinhalt in die Zwischenablage kopiert.")
+        self._zwischenablage_befuellen(wert, "Zellinhalt in die Zwischenablage kopiert.")
         return "break"
 
     def schliessen(self):
         if self.laeuft:
             messagebox.showinfo("Bitte warten", "Der NaMi-Abruf wird noch abgeschlossen.")
             return
+        self.progressbar.stop()
         self.destroy()
 
 

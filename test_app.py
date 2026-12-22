@@ -9,7 +9,7 @@ from marshmallow import ValidationError
 from requests import HTTPError
 
 from app import Anwendung, validierungsdetails
-from easyverein_service import Abgleichsergebnis, FeldzuordnungOhneMitglied
+from easyverein_service import Abgleichsergebnis, EasyVereinStatus, FeldzuordnungOhneMitglied
 from nami_service import Mitglied
 
 
@@ -48,6 +48,7 @@ class AnmeldungTests(unittest.TestCase):
         self.anwendung.update_idletasks()
 
     def tearDown(self):
+        self.anwendung.progressbar.stop()
         for timer in self.anwendung.tk.splitlist(self.anwendung.tk.call("after", "info")):
             self.anwendung.after_cancel(timer)
         self.anwendung.destroy()
@@ -102,11 +103,14 @@ class AnmeldungTests(unittest.TestCase):
             anwendung.laden.invoke()
             thread.assert_called_once()
             self.assertEqual(str(anwendung.zugangsdaten_button["state"]), "disabled")
+            self.assertIn("NaMi-Mitglieder werden geladen", anwendung.liste_meldung.get())
 
     def test_zugangsdaten_speichern_und_ersetzen_setzt_ergebnisse_zurueck(self):
         anwendung = self.anwendung
         anwendung.mitglieder = [Mitglied("1", "Anna", "Muster", None, "Normal", "Rover", "Aktiv")]
-        anwendung.easy_status = {"1": "Ja"}
+        anwendung.easy_status = {
+            "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
+        }
         anwendung.abgleich_button.configure(state="normal")
         with patch("app.simpledialog.askstring", side_effect=["123", " testpasswort "]) as eingabe, \
              patch("app.zugangsdaten_speichern") as speichern, \
@@ -121,7 +125,9 @@ class AnmeldungTests(unittest.TestCase):
 
     def test_abbruch_oder_speicherfehler_lassen_alte_ergebnisse_unveraendert(self):
         anwendung = self.anwendung
-        anwendung.easy_status = {"1": "Ja"}
+        anwendung.easy_status = {
+            "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
+        }
         with patch("app.simpledialog.askstring", side_effect=["123", None]), \
              patch("app.zugangsdaten_speichern") as speichern:
             anwendung.zugangsdaten_eingeben()
@@ -131,7 +137,10 @@ class AnmeldungTests(unittest.TestCase):
              patch("app.messagebox.showerror") as fehler:
             anwendung.zugangsdaten_eingeben()
             self.assertNotIn("testpasswort", fehler.call_args.args[1])
-        self.assertEqual(anwendung.easy_status, {"1": "Ja"})
+        self.assertEqual(
+            anwendung.easy_status,
+            {"1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value},
+        )
 
     def test_fehlende_oder_nicht_lesbare_zugangsdaten_starten_keinen_abruf(self):
         anwendung = self.anwendung
@@ -155,44 +164,237 @@ class AnmeldungTests(unittest.TestCase):
             Mitglied("3", "Clara", "Muster", None, "Normal", "Rover", "Inaktiv"),
         ]
         anwendung.filter["Status"].set("Alle")
-        anwendung.easy_ergebnisse.put((Abgleichsergebnis({"1": "Ja", "3": "Ja"}, False), None, None))
+        anwendung.easy_ergebnisse.put((Abgleichsergebnis({
+            "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+            "3": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+        }, False), None, None))
         anwendung.easy_ergebnis_pruefen()
         zeilen = anwendung.tabelle.get_children()
         self.assertEqual([anwendung.tabelle.item(z, "values")[-1] for z in zeilen],
-                         ["Ja", "Nein", "Nicht geprüft"])
+                         [
+                             EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+                             EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+                             EasyVereinStatus.NICHT_ABGEGLICHEN_INAKTIV.value,
+                         ])
 
-    def test_vorschau_zeigt_daten_ohne_uebertragung(self):
+    def test_abgleichuebersicht_zaehlt_statusse_und_filtert_abweichungen(self):
         anwendung = self.anwendung
-        anwendung.mitglieder = [Mitglied(
+        anwendung.mitglieder = [
+            Mitglied("1", "Anna", "Muster", None, "Normal", "Rover", "Aktiv"),
+            Mitglied("2", "Ben", "Muster", None, "Normal", "Rover", "Aktiv"),
+            Mitglied("3", "Clara", "Muster", None, "Normal", "Rover", "Aktiv"),
+            Mitglied("4", "Dana", "Muster", None, "Normal", "Rover", "Aktiv"),
+            Mitglied("", "Eli", "Muster", None, "Normal", "Rover", "Aktiv"),
+            Mitglied("6", "Frank", "Muster", None, "Normal", "Rover", "Inaktiv"),
+        ]
+        anwendung.easy_abgeglichen = True
+        anwendung.easy_status = {
+            "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+            "2": EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+            "3": EasyVereinStatus.MEHRERE_TREFFER.value,
+            "4": EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR.value,
+        }
+        anwendung.filter["Status"].set("Alle")
+        anwendung.zusammenfassung_aktualisieren()
+        self.assertEqual(
+            {status: variable.get() for status, variable in anwendung.zusammenfassung_werte.items()},
+            {
+                EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN: "1",
+                EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN: "1",
+                EasyVereinStatus.MEHRERE_TREFFER: "1",
+                EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR: "1",
+                EasyVereinStatus.MITGLIEDSNUMMER_FEHLT: "1",
+            },
+        )
+        self.assertEqual(str(anwendung.abweichungen_check["state"]), "normal")
+        anwendung.nur_abweichungen.set(True)
+        anwendung.anzeigen()
+        self.assertEqual(
+            [anwendung.tabelle.item(row, "values")[0] for row in anwendung.tabelle.get_children()],
+            ["2", "3", "4", ""],
+        )
+
+    def test_easyverein_statusfilter_unterscheidet_ungeprueft_und_nicht_abgeglichen(self):
+        anwendung = self.anwendung
+        anwendung.mitglieder = [
+            Mitglied("1", "Anna", "Muster", None, "Normal", "Rover", "Aktiv"),
+            Mitglied("2", "Ben", "Muster", None, "Normal", "Rover", "Aktiv"),
+            Mitglied("3", "Clara", "Muster", None, "Normal", "Rover", "Aktiv"),
+            Mitglied("4", "Dana", "Muster", None, "Normal", "Rover", "Aktiv"),
+            Mitglied("", "Eli", "Muster", None, "Normal", "Rover", "Aktiv"),
+            Mitglied("6", "Frank", "Muster", None, "Normal", "Rover", "Inaktiv"),
+        ]
+        anwendung.easy_abgeglichen = True
+        anwendung.easy_status = {
+            "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+            "2": EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+            "3": EasyVereinStatus.MEHRERE_TREFFER.value,
+            "4": EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR.value,
+        }
+        anwendung.filter["Status"].set("Alle")
+        anwendung.filter["easyVerein-Status"].set(EasyVereinStatus.MEHRERE_TREFFER.value)
+        self.assertEqual(
+            [anwendung.tabelle.item(row, "values")[0] for row in anwendung.tabelle.get_children()],
+            ["3"],
+        )
+        anwendung.filter["easyVerein-Status"].set(EasyVereinStatus.MITGLIEDSNUMMER_FEHLT.value)
+        self.assertEqual(
+            [anwendung.tabelle.item(row, "values")[0] for row in anwendung.tabelle.get_children()],
+            [""],
+        )
+        anwendung.filter["easyVerein-Status"].set(EasyVereinStatus.NICHT_ABGEGLICHEN_INAKTIV.value)
+        self.assertEqual(
+            [anwendung.tabelle.item(row, "values")[0] for row in anwendung.tabelle.get_children()],
+            ["6"],
+        )
+        anwendung.easy_abgeglichen = False
+        anwendung.easy_status = {}
+        anwendung.filter["easyVerein-Status"].set(EasyVereinStatus.NOCH_NICHT_GEPRUEFT.value)
+        self.assertEqual(
+            [anwendung.tabelle.item(row, "values")[0] for row in anwendung.tabelle.get_children()],
+            ["1", "2", "3", "4"],
+        )
+
+    def test_weitere_filter_werden_bei_bedarf_eingeblendet(self):
+        anwendung = self.anwendung
+        anwendung.update()
+        self.assertFalse(anwendung.erweiterte_filter.winfo_ismapped())
+        anwendung.filter["Stufe"].set("Rover")
+        self.assertIn("1 aktiv", anwendung.weitere_filter_button["text"])
+        anwendung.weitere_filter_button.invoke()
+        anwendung.update_idletasks()
+        self.assertTrue(anwendung.erweiterte_filter.winfo_ismapped())
+        self.assertIn("ausblenden", anwendung.weitere_filter_button["text"])
+        anwendung.weitere_filter_button.invoke()
+        anwendung.update_idletasks()
+        self.assertFalse(anwendung.erweiterte_filter.winfo_ismapped())
+        self.assertIn("1 aktiv", anwendung.weitere_filter_button["text"])
+        anwendung.filter["Stufe"].set("Alle")
+        self.assertNotIn("aktiv", anwendung.weitere_filter_button["text"])
+
+    def test_tabellenhinweis_erklaert_leerzustand_und_filtertreffer(self):
+        anwendung = self.anwendung
+        anwendung.anzeigen()
+        self.assertIn("Noch keine Mitglieder geladen", anwendung.liste_meldung.get())
+        anwendung.nami_geladen = True
+        anwendung.anzeigen()
+        self.assertIn("NaMi hat keine Mitglieder zurückgegeben", anwendung.liste_meldung.get())
+        anwendung.mitglieder = [
+            Mitglied("1", "Anna", "Muster", None, "Normal", "Rover", "Aktiv")
+        ]
+        anwendung.nami_geladen = True
+        anwendung.filter["Status"].set("Alle")
+        anwendung.filter["Name"].set("nicht vorhanden")
+        self.assertEqual(
+            anwendung.liste_meldung.get(), "Keine Mitglieder entsprechen den gesetzten Filtern."
+        )
+
+    def test_auswahl_bleibt_erhalten_solange_der_filter_sie_nicht_entfernt(self):
+        anwendung = self.anwendung
+        anwendung.mitglieder = [
+            Mitglied("1", "Anna", "Muster", None, "Normal", "Rover", "Aktiv"),
+            Mitglied("2", "Ben", "Muster", None, "Normal", "Rover", "Aktiv"),
+        ]
+        anwendung.filter["Status"].set("Alle")
+        zeile = anwendung.tabelle.get_children()[0]
+        anwendung.tabelle.selection_set(zeile)
+        anwendung.auswahl_aktualisieren()
+        anwendung.filter["Name"].set("Anna")
+        self.assertEqual(len(anwendung.tabelle.selection()), 1)
+        self.assertEqual(anwendung.detail_werte["vorname"].get(), "Anna")
+        anwendung.filter["Name"].set("Ben")
+        self.assertEqual(anwendung.tabelle.selection(), ())
+        self.assertTrue(anwendung.detail_leer.winfo_manager())
+
+    def test_tabelle_sortieren_und_filter_zuruecksetzen(self):
+        anwendung = self.anwendung
+        anwendung.mitglieder = [
+            Mitglied("1", "Zoe", "Zulu", None, "Normal", "Rover", "Aktiv"),
+            Mitglied("2", "Anna", "Alpha", None, "Normal", "Rover", "Aktiv"),
+        ]
+        anwendung.filter["Status"].set("Alle")
+        anwendung.tabelle_sortieren("nachname")
+        self.assertEqual(
+            [anwendung.tabelle.item(row, "values")[2] for row in anwendung.tabelle.get_children()],
+            ["Alpha", "Zulu"],
+        )
+        anwendung.tabelle_sortieren("nachname")
+        self.assertEqual(
+            [anwendung.tabelle.item(row, "values")[2] for row in anwendung.tabelle.get_children()],
+            ["Zulu", "Alpha"],
+        )
+        anwendung.filter["Name"].set("Zoe")
+        anwendung.filter["Stufe"].set("Rover")
+        anwendung.filter["easyVerein-Status"].set(
+            EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
+        )
+        anwendung.nur_abweichungen.set(True)
+        anwendung.filter_zuruecksetzen()
+        self.assertEqual(anwendung.filter["Name"].get(), "")
+        self.assertEqual(anwendung.filter["Stufe"].get(), "Alle")
+        self.assertEqual(anwendung.filter["Status"].get(), "Alle")
+        self.assertEqual(anwendung.filter["easyVerein-Status"].get(), "Alle")
+        self.assertFalse(anwendung.nur_abweichungen.get())
+        self.assertEqual(len(anwendung.tabelle.get_children()), 2)
+
+    def test_markierte_zeile_kopieren(self):
+        anwendung = self.anwendung
+        anwendung.mitglieder = [
+            Mitglied("123", "Anna", "Muster", None, "Normal", "Rover", "Aktiv")
+        ]
+        anwendung.filter["Status"].set("Alle")
+        anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
+        with patch.object(anwendung, "clipboard_clear") as leeren, \
+             patch.object(anwendung, "clipboard_append") as kopieren:
+            anwendung.zeile_kopieren()
+        leeren.assert_called_once()
+        kopieren.assert_called_once_with(
+            "123\tAnna\tMuster\t\tNormal\tRover\t"
+            f"{EasyVereinStatus.NOCH_NICHT_GEPRUEFT.value}"
+        )
+        self.assertIn("Zeile", anwendung.meldung.get())
+
+    def test_mitgliederdetails_zeigen_alle_nami_daten_und_easyverein_status(self):
+        anwendung = self.anwendung
+        anwendung.update()
+        self.assertTrue(anwendung.detail_leer.winfo_ismapped())
+        self.assertFalse(anwendung.detail_nami.winfo_ismapped())
+        mitglied = Mitglied(
             "123", "Anna", "Muster", date(2012, 4, 3), "Normal", "Rover", "Aktiv",
             eintrittsdatum=date(2021, 6, 1), strasse="Musterstraße 7a",
-            plz="01234", ort="Musterstadt", aktive_stufen=("Rover",),
-        )]
+            plz="01234", ort="Musterstadt", aktive_stufen=("Rover",), leiter=True,
+        )
+        anwendung.mitglieder = [mitglied]
+        anwendung.easy_abgeglichen = True
+        anwendung.easy_status = {
+            "123": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
+        }
         anwendung.filter["Status"].set("Alle")
         anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
-        with patch("app.messagebox.showinfo") as info:
-            anwendung.uebertragungsvorschau()
-        text = info.call_args.args[1]
-        for wert in ("Anna", "Muster", "03.04.2012", "01.06.2021", "Rover",
-                     "Musterstraße 7a", "01234", "Musterstadt"):
-            self.assertIn(wert, text)
-        self.assertIn("keine Daten verändert", text)
-
-    def test_vorschau_lehnt_unzugeordnete_zeile_ab(self):
-        anwendung = self.anwendung
-        anwendung.easy_unzugeordnet = (FeldzuordnungOhneMitglied(11, "123"),)
-        anwendung.filter["Status"].set("Alle")
-        anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
-        with patch("app.messagebox.showwarning") as warnung, \
-             patch("app.messagebox.showinfo") as info:
-            anwendung.uebertragungsvorschau()
-        warnung.assert_called_once()
-        info.assert_not_called()
+        anwendung.auswahl_aktualisieren()
+        anwendung.update_idletasks()
+        self.assertFalse(anwendung.detail_leer.winfo_ismapped())
+        self.assertTrue(anwendung.detail_nami.winfo_ismapped())
+        self.assertEqual(
+            {key: variable.get() for key, variable in anwendung.detail_werte.items()},
+            {
+                "nummer": "123", "vorname": "Anna", "nachname": "Muster",
+                "geburtsdatum": "03.04.2012", "beitragsart": "Normal",
+                "stufe": "Rover", "aktive_stufen": "Rover", "leiter": "Ja",
+                "status": "Aktiv", "eintrittsdatum": "01.06.2021",
+                "strasse": "Musterstraße 7a", "plz": "01234",
+                "ort": "Musterstadt",
+                "easyverein": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+            },
+        )
+        self.assertFalse(hasattr(anwendung, "vorschau_button"))
 
     def test_fehlgeschlagener_abgleich_zeigt_keine_nein_ergebnisse(self):
         anwendung = self.anwendung
         anwendung.mitglieder = [Mitglied("1", "Anna", "Muster", None, "Normal", "Rover", "Aktiv")]
-        anwendung.easy_status = {"1": "Ja"}
+        anwendung.easy_status = {
+            "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
+        }
         anwendung.filter["Status"].set("Alle")
         with patch("app.schluessel_laden", return_value="test-token"), \
              patch("app.threading.Thread"), \
@@ -201,7 +403,10 @@ class AnmeldungTests(unittest.TestCase):
             anwendung.easy_ergebnisse.put((None, "Testfehler", None))
             anwendung.easy_ergebnis_pruefen()
         zeile = anwendung.tabelle.get_children()[0]
-        self.assertEqual(anwendung.tabelle.item(zeile, "values")[-1], "Nicht geprüft")
+        self.assertEqual(
+            anwendung.tabelle.item(zeile, "values")[-1],
+            EasyVereinStatus.NOCH_NICHT_GEPRUEFT.value,
+        )
         anzeigen.assert_called_once_with("easyVerein", "Testfehler")
 
     def test_erneuerungshinweis_wird_angezeigt(self):
@@ -217,26 +422,31 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.mitglieder = [Mitglied("1", "Anna", "Muster", None, "Normal", "Rover", "Aktiv")]
         anwendung.filter["Status"].set("Alle")
         felder = (FeldzuordnungOhneMitglied(11, "1"), FeldzuordnungOhneMitglied(12, ""))
-        anwendung.easy_ergebnisse.put((Abgleichsergebnis({"1": "Ungeklärt"}, False, felder), None, None))
+        anwendung.easy_ergebnisse.put((Abgleichsergebnis({
+            "1": EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR.value
+        }, False, felder), None, None))
         with patch("app.messagebox.showwarning") as warnung:
             anwendung.easy_ergebnis_pruefen()
         zeilen = anwendung.tabelle.get_children()
-        self.assertEqual(len(zeilen), 3)
-        self.assertEqual(anwendung.tabelle.item(zeilen[0], "values")[-1], "Ungeklärt")
-        self.assertEqual(anwendung.tabelle.item(zeilen[1], "values")[0], "1")
-        self.assertEqual(anwendung.tabelle.item(zeilen[1], "values")[-1], "Ohne Mitglied (Zuord. 11)")
-        self.assertEqual(anwendung.tabelle.item(zeilen[2], "values")[0], "(keine Nummer)")
-        self.assertEqual(anwendung.tabelle.item(zeilen[2], "values")[-1], "Ohne Mitglied (Zuord. 12)")
+        self.assertEqual(len(zeilen), 1)
+        self.assertEqual(
+            anwendung.tabelle.item(zeilen[0], "values")[-1],
+            EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR.value,
+        )
+        zuordnungen = anwendung.unzugeordnet_tabelle.get_children()
+        self.assertEqual(len(zuordnungen), 2)
+        self.assertEqual(anwendung.unzugeordnet_tabelle.item(zuordnungen[0], "values"), ("11", "1"))
+        self.assertEqual(anwendung.unzugeordnet_tabelle.item(zuordnungen[1], "values"),
+                         ("12", "(keine Nummer)"))
+        self.assertIn("(2)", anwendung.notebook.tab(1, "text"))
         warnung.assert_not_called()
-        self.assertIn("2 Feldzuordnung(en) ohne Mitglied zusätzlich angezeigt", anwendung.meldung.get())
         for filtername, wert in (("Name", "Anna"), ("Stufe", "Rover"),
                                  ("Status", "Aktiv"), ("Beitragsart", "Normal")):
             with self.subTest(filter=filtername):
                 anwendung.filter[filtername].set(wert)
                 self.assertEqual(len(anwendung.tabelle.get_children()), 1)
-                self.assertIn("wegen Filter ausgeblendet", anwendung.meldung.get())
                 anwendung.filter[filtername].set("" if filtername == "Name" else "Alle")
-                self.assertEqual(len(anwendung.tabelle.get_children()), 3)
+                self.assertEqual(len(anwendung.tabelle.get_children()), 1)
 
     def test_erneuerungshinweis_und_fehlende_referenz_bleiben_getrennt(self):
         anwendung = self.anwendung
@@ -247,7 +457,7 @@ class AnmeldungTests(unittest.TestCase):
         warnung.assert_called_once()
         self.assertIn("Erneuerung", warnung.call_args.args[1])
         self.assertNotIn("Feldzuordnung", warnung.call_args.args[1])
-        self.assertIn("1 Feldzuordnung(en) ohne Mitglied", anwendung.meldung.get())
+        self.assertIn("(1)", anwendung.notebook.tab(1, "text"))
 
     def test_abgelehnter_schluessel_wird_verstaendlich_gemeldet(self):
         anwendung = self.anwendung
@@ -262,7 +472,9 @@ class AnmeldungTests(unittest.TestCase):
 
     def test_schluessel_ersetzen_setzt_abgleich_zurueck(self):
         anwendung = self.anwendung
-        anwendung.easy_status = {"1": "Ja"}
+        anwendung.easy_status = {
+            "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
+        }
         anwendung.easy_unzugeordnet = (FeldzuordnungOhneMitglied(11, "1"),)
         with patch("app.simpledialog.askstring", return_value="neuer-test-token"), \
              patch("app.schluessel_speichern") as speichern, \

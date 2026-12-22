@@ -3,7 +3,8 @@ from datetime import date
 from unittest.mock import MagicMock, patch
 
 from easyverein_service import (
-    EasyVereinFehler, FeldzuordnungOhneMitglied, mitgliedsnummern_laden, schluessel_speichern,
+    EasyVereinFehler, EasyVereinStatus, FeldzuordnungOhneMitglied,
+    mitgliedsnummern_laden, schluessel_speichern,
 )
 
 
@@ -50,7 +51,11 @@ class EasyVereinTests(unittest.TestCase):
         with patch("easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             result = mitgliedsnummern_laden("test-token", date(2026, 12, 22))
-        self.assertEqual(result.status, {"123": "Ja", "456": "Mehrdeutig", "333": "Ungeklärt"})
+        self.assertEqual(result.status, {
+            "123": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+            "456": EasyVereinStatus.MEHRERE_TREFFER.value,
+            "333": EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR.value,
+        })
         self.assertTrue(result.erneuerung_empfohlen)
         self.assertEqual(session.get.call_args_list[2].kwargs["params"]["page"], 2)
         self.assertTrue(all(call.kwargs["allow_redirects"] is False
@@ -75,6 +80,40 @@ class EasyVereinTests(unittest.TestCase):
             factory.return_value.__enter__.return_value = session
             with self.assertRaisesRegex(EasyVereinFehler, "nicht eindeutig"):
                 mitgliedsnummern_laden("test-token")
+
+    def test_ungueltige_feld_id_wird_abgelehnt(self):
+        for feld_id in (True, 0, -1):
+            with self.subTest(feld_id=feld_id):
+                session = MagicMock()
+                session.get.return_value = seite([
+                    {"id": feld_id, "name": "DPSG Mitglieds-Nr.", "kind": "e"},
+                ])
+                with patch("easyverein_service.requests.Session") as factory:
+                    factory.return_value.__enter__.return_value = session
+                    with self.assertRaisesRegex(EasyVereinFehler, "nicht eindeutig"):
+                        mitgliedsnummern_laden("test-token")
+                self.assertEqual(session.get.call_count, 1)
+
+    def test_boolesche_mitglieds_id_wird_abgelehnt(self):
+        session = MagicMock()
+        session.get.side_effect = [
+            seite([{"id": 7, "name": "DPSG Mitglieds-Nr.", "kind": "e"}]),
+            seite([mitglied(True)]),
+        ]
+        with patch("easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            with self.assertRaisesRegex(EasyVereinFehler, "Mitglieds-IDs"):
+                mitgliedsnummern_laden("test-token")
+        self.assertEqual(session.get.call_count, 2)
+
+    def test_ungueltiger_eintrag_in_ergebnisliste_wird_abgelehnt(self):
+        session = MagicMock()
+        session.get.return_value = seite(["kein Mitgliedsobjekt"])
+        with patch("easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            with self.assertRaisesRegex(EasyVereinFehler, "unerwartetes Format"):
+                mitgliedsnummern_laden("test-token")
+        self.assertEqual(session.get.call_count, 1)
 
     def test_fremde_folgeseite_wird_nicht_aufgerufen(self):
         session = MagicMock()
@@ -112,7 +151,10 @@ class EasyVereinTests(unittest.TestCase):
         with patch("easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             result = mitgliedsnummern_laden("test-token")
-        self.assertEqual(result.status, {"123": "Ungeklärt", "456": "Ungeklärt"})
+        self.assertEqual(result.status, {
+            "123": EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR.value,
+            "456": EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR.value,
+        })
         self.assertEqual(result.referenzen_ohne_mitglied, 3)
         self.assertEqual(result.unzugeordnete_felder, (
             FeldzuordnungOhneMitglied(11, "123"),

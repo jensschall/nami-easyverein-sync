@@ -1,4 +1,5 @@
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
 from functools import partial
@@ -15,6 +16,7 @@ _USER = "NaMi-Anmeldung"
 
 
 def zugangsdaten_speichern(nummer: str, passwort: str) -> None:
+    """Speichert NaMi-Zugangsdaten im Windows-Anmeldeinformationsspeicher."""
     nummer = nummer.strip()
     if not nummer or not passwort:
         raise ValueError("Mitgliedsnummer und Passwort dürfen nicht leer sein.")
@@ -23,6 +25,7 @@ def zugangsdaten_speichern(nummer: str, passwort: str) -> None:
 
 
 def zugangsdaten_laden() -> tuple[str, str] | None:
+    """Lädt gespeicherte NaMi-Zugangsdaten oder gibt ``None`` zurück."""
     daten = WinVaultKeyring().get_password(_SERVICE, _USER)
     if daten is None:
         return None
@@ -51,7 +54,7 @@ class Mitglied:
     aktive_stufen: tuple[str, ...] = ()
 
 
-def _text(value):
+def _text(value: object) -> str:
     return "" if value is None else str(value).strip()
 
 
@@ -67,7 +70,10 @@ def stufen(mitglied: Mitglied) -> tuple[str, ...]:
     return werte
 
 
-def aktive_taetigkeiten(nami: NaMi, mitglied_id: int, heute: date):
+def aktive_taetigkeiten(
+    nami: NaMi, mitglied_id: int, heute: date
+) -> Iterator[tuple[int, int | None]]:
+    """Liefert aktive Tätigkeiten des Mitglieds in der eigenen Gruppierung."""
     url = f"{URLS['MGL_TAETIGKEITEN']}{mitglied_id}/"
     ids = set()
     start = 0
@@ -82,7 +88,12 @@ def aktive_taetigkeiten(nami: NaMi, mitglied_id: int, heute: date):
             taetigkeit = SearchActivitySchema(
                 only=("id", "entries_aktivVon", "entries_aktivBis")
             ).load({key: eintrag[key] for key in ("id", "entries_aktivVon", "entries_aktivBis")})
-            if not isinstance(taetigkeit.id, int) or taetigkeit.id <= 0 or taetigkeit.id in ids:
+            if (
+                isinstance(taetigkeit.id, bool)
+                or not isinstance(taetigkeit.id, int)
+                or taetigkeit.id <= 0
+                or taetigkeit.id in ids
+            ):
                 raise ValueError("NaMi lieferte doppelte oder fehlende Tätigkeits-IDs.")
             ids.add(taetigkeit.id)
             if taetigkeit.aktivVon is None:
@@ -108,10 +119,12 @@ def aktive_taetigkeiten(nami: NaMi, mitglied_id: int, heute: date):
 
 
 def ist_leiter(nami: NaMi, mitglied_id: int, heute: date) -> bool:
+    """Prüft, ob das Mitglied heute eine aktive Leitungstätigkeit hat."""
     return any(taetigkeit == 6 for taetigkeit, _ in aktive_taetigkeiten(nami, mitglied_id, heute))
 
 
 def mitglieder_laden(nummer: str, passwort: str) -> list[Mitglied]:
+    """Lädt und normalisiert die Mitglieder der angemeldeten NaMi-Gruppierung."""
     nami = NaMi(config={})
     nami.s.request = partial(nami.s.request, timeout=20)
     angemeldet = False
@@ -179,6 +192,7 @@ def mitglieder_laden(nummer: str, passwort: str) -> list[Mitglied]:
 
 def filtern(mitglieder: list[Mitglied], name: str, stufe: str,
             status: str, beitragsart: str) -> list[Mitglied]:
+    """Filtert Mitglieder nach Name, Stufe, Status und Beitragsart."""
     suchname = " ".join(name.casefold().split())
     return [
         m for m in mitglieder

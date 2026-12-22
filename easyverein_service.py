@@ -1,6 +1,9 @@
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
+from enum import StrEnum
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import requests
@@ -14,7 +17,19 @@ _FELD = "DPSG Mitglieds-Nr."
 
 
 class EasyVereinFehler(Exception):
+    """Beschreibt eine unerwartete oder ungültige easyVerein-Antwort."""
+
     pass
+
+
+class EasyVereinStatus(StrEnum):
+    AKTIVE_MITGLIEDSCHAFT_GEFUNDEN = "Aktive Mitgliedschaft gefunden"
+    KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN = "Keine aktive Mitgliedschaft gefunden"
+    MEHRERE_TREFFER = "Mehrere Treffer"
+    STATUS_NICHT_FESTSTELLBAR = "Status nicht feststellbar"
+    NOCH_NICHT_GEPRUEFT = "Noch nicht geprüft"
+    MITGLIEDSNUMMER_FEHLT = "Mitgliedsnummer fehlt"
+    NICHT_ABGEGLICHEN_INAKTIV = "Nicht abgeglichen (inaktiv)"
 
 
 @dataclass(frozen=True)
@@ -35,16 +50,23 @@ class Abgleichsergebnis:
 
 
 def schluessel_speichern(schluessel: str) -> None:
+    """Speichert den easyVerein-API-Schlüssel im Windows-Anmeldeinformationsspeicher."""
     if not schluessel.strip():
         raise ValueError("Der API-Schlüssel darf nicht leer sein.")
     WinVaultKeyring().set_password(_SERVICE, _USER, schluessel.strip())
 
 
 def schluessel_laden() -> str | None:
+    """Lädt den gespeicherten easyVerein-API-Schlüssel."""
     return WinVaultKeyring().get_password(_SERVICE, _USER)
 
 
-def _seiten(session: requests.Session, endpunkt: str, params: dict) -> tuple[list[dict], bool | None]:
+def _seiten(
+    session: requests.Session,
+    endpunkt: str,
+    params: Mapping[str, str | int],
+) -> tuple[list[dict[str, Any]], bool | None]:
+    """Lädt alle Seiten eines Endpunkts und prüft die Folgeseiten-Links."""
     url = f"{_BASE_URL}/{endpunkt}"
     page = 1
     ergebnisse = []
@@ -60,7 +82,13 @@ def _seiten(session: requests.Session, endpunkt: str, params: dict) -> tuple[lis
             header.strip().lower() if isinstance(header, str) else ""
         ))
         daten = antwort.json()
-        if not isinstance(daten, dict) or not isinstance(daten.get("results"), list) or "next" not in daten:
+        if (
+            not isinstance(daten, dict)
+            or not isinstance(daten.get("results"), list)
+            or "next" not in daten
+        ):
+            raise EasyVereinFehler("Die easyVerein-Antwort hat ein unerwartetes Format.")
+        if any(not isinstance(eintrag, dict) for eintrag in daten["results"]):
             raise EasyVereinFehler("Die easyVerein-Antwort hat ein unerwartetes Format.")
         ergebnisse.extend(daten["results"])
         naechste = daten["next"]
@@ -80,7 +108,7 @@ def _seiten(session: requests.Session, endpunkt: str, params: dict) -> tuple[lis
         page += 1
 
 
-def _referenz_id(wert: str, endpunkt: str) -> int:
+def _referenz_id(wert: object, endpunkt: str) -> int:
     if not isinstance(wert, str):
         raise EasyVereinFehler("easyVerein lieferte eine ungültige Referenz.")
     link = urlsplit(wert)
@@ -94,7 +122,7 @@ def _referenz_id(wert: str, endpunkt: str) -> int:
     return int(id_text)
 
 
-def _mitgliedsstatus(mitglied: dict, heute: date) -> str:
+def _mitgliedsstatus(mitglied: Mapping[str, Any], heute: date) -> str:
     if not isinstance(mitglied.get("is_application"), bool):
         raise EasyVereinFehler("easyVerein lieferte keinen gültigen Antragsstatus.")
     if mitglied["is_application"]:
@@ -108,7 +136,40 @@ def _mitgliedsstatus(mitglied: dict, heute: date) -> str:
     return "aktiv" if eintritt else "ungeklärt"
 
 
+def _mitgliedsstatusse_laden(
+    mitglieder: list[dict[str, Any]], heute: date
+) -> dict[int, str]:
+    status = {}
+    for mitglied in mitglieder:
+        mitglied_id = mitglied["id"]
+        if (
+            isinstance(mitglied_id, bool)
+            or not isinstance(mitglied_id, int)
+            or mitglied_id <= 0
+            or mitglied_id in status
+        ):
+            raise EasyVereinFehler("easyVerein lieferte doppelte oder ungültige Mitglieds-IDs.")
+        status[mitglied_id] = _mitgliedsstatus(mitglied, heute)
+    return status
+
+
+def _abgleichsstatus_erstellen(
+    treffer: dict[str, dict[int, str]], ungeklärt: set[str]
+) -> dict[str, str]:
+    ergebnis = {}
+    for nummer in treffer.keys() | ungeklärt:
+        eintraege = treffer.get(nummer, {})
+        if len(eintraege) > 1:
+            ergebnis[nummer] = EasyVereinStatus.MEHRERE_TREFFER.value
+        elif nummer in ungeklärt or "ungeklärt" in eintraege.values():
+            ergebnis[nummer] = EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR.value
+        else:
+            ergebnis[nummer] = EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
+    return ergebnis
+
+
 def mitgliedsnummern_laden(schluessel: str, heute: date | None = None) -> Abgleichsergebnis:
+    """Gleicht DPSG-Mitgliedsnummern lesend mit aktiven easyVerein-Mitgliedern ab."""
     heute = heute or date.today()
     with requests.Session() as session:
         session.headers.update({"Authorization": f"Bearer {schluessel}"})
@@ -116,18 +177,18 @@ def mitgliedsnummern_laden(schluessel: str, heute: date | None = None) -> Abglei
             "query": "{id,name,kind}", "name": _FELD, "kind": "e",
         })
         passende = [feld for feld in felder if feld["name"] == _FELD and feld["kind"] == "e"]
-        if len(passende) != 1 or not isinstance(passende[0]["id"], int):
+        if (
+            len(passende) != 1
+            or isinstance(passende[0]["id"], bool)
+            or not isinstance(passende[0]["id"], int)
+            or passende[0]["id"] <= 0
+        ):
             raise EasyVereinFehler("Das individuelle DPSG-Feld wurde nicht eindeutig gefunden.")
         feld_id = passende[0]["id"]
         mitglieder, mitglieder_empfehlung = _seiten(session, "member", {
             "query": "{id,join_date,resignation_date,is_application}",
         })
-        status = {}
-        for mitglied in mitglieder:
-            id_ = mitglied["id"]
-            if not isinstance(id_, int) or id_ <= 0 or id_ in status:
-                raise EasyVereinFehler("easyVerein lieferte doppelte oder ungültige Mitglieds-IDs.")
-            status[id_] = _mitgliedsstatus(mitglied, heute)
+        status = _mitgliedsstatusse_laden(mitglieder, heute)
         zuordnungen, zuordnungen_empfehlung = _seiten(session, "member-custom-field-assignment", {
             "query": "{id,value,user_object,custom_field}", "custom_field": feld_id,
         })
@@ -157,15 +218,7 @@ def mitgliedsnummern_laden(schluessel: str, heute: date | None = None) -> Abglei
                 raise EasyVereinFehler("Eine easyVerein-Feldzuordnung verweist auf ein nicht lesbares Mitglied.")
             if nummer and status[mitglied_id] != "inaktiv":
                 treffer[nummer][mitglied_id] = status[mitglied_id]
-        result = {}
-        for nummer in treffer.keys() | ungeklaert:
-            eintraege = treffer.get(nummer, {})
-            if len(eintraege) > 1:
-                result[nummer] = "Mehrdeutig"
-            elif nummer in ungeklaert or "ungeklärt" in eintraege.values():
-                result[nummer] = "Ungeklärt"
-            else:
-                result[nummer] = "Ja"
+        result = _abgleichsstatus_erstellen(treffer, ungeklaert)
         empfehlungen = (feld_empfehlung, mitglieder_empfehlung, zuordnungen_empfehlung)
         empfehlung = True if True in empfehlungen else (None if None in empfehlungen else False)
         return Abgleichsergebnis(result, empfehlung, tuple(unzugeordnete_felder))

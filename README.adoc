@@ -16,28 +16,37 @@ easyVerein-Daten; eine Übertragung zwischen den Systemen ist nicht enthalten.
 == Funktionen
 
 Das lokale Python-Programm ist für Windows vorgesehen und zeigt die Mitglieder
-der eigenen Gruppierung an.
-Die Liste enthält Mitgliedsnummer, Name, Geburtsdatum, Beitragsart und Stufe.
-Die Spalte „Stufe“ zeigt zusätzlich „Leiter“, wenn eine Leitungstätigkeit in
-der eigenen Gruppierung aktuell aktiv ist.
-Sie lässt sich nach Name, Stufe, Status und Beitragsart filtern. Standardmäßig
-werden aktive Mitglieder angezeigt; für andere Status den Filter ändern.
-Um einen Zellinhalt zu kopieren, die Zeile markieren, mit der Maus auf die
-Zelle zeigen und `Strg+C` drücken. Der Inhalt lässt sich anschließend mit
-`Strg+V` einfügen.
+der eigenen Gruppierung an. Die Tabellenüberschriften `NaMi-…` kennzeichnen
+abgerufene NaMi-Mitgliedsdaten. Die Spalte *easyVerein-Status* zeigt dagegen
+ausschließlich das Ergebnis des Abgleichs anhand der DPSG-Mitgliedsnummer;
+sie enthält keine von easyVerein übernommenen persönlichen Mitgliederdaten.
+
+Ein ausgewähltes Mitglied erscheint rechts im Detailbereich. Der Bereich
+*NaMi-Daten (abgerufen)* zeigt alle geladenen NaMi-Angaben: Mitgliedsnummer,
+Vor- und Nachname, Geburtsdatum, Beitragsart, NaMi-Stufe, aktive Stufen,
+aktive Leitungstätigkeit, Mitgliedsstatus, Eintrittsdatum und Adresse.
+*easyVerein (nur Abgleich)* zeigt separat den abgeleiteten Abgleichstatus.
+Die Mitgliedsliste lässt sich nach NaMi-Name und easyVerein-Status filtern;
+weitere Filter für NaMi-Stufe, NaMi-Status und NaMi-Beitragsart erscheinen bei
+Bedarf unter *Weitere Filter anzeigen*. Standardmäßig werden aktive Mitglieder
+angezeigt; für andere Status den NaMi-Status-Filter ändern. Die
+Spaltenüberschriften sortieren die Liste. Über *Filter zurücksetzen* lassen
+sich alle Filter auf einmal entfernen.
+Mit `Strg+C` wird die Zelle unter dem Mauszeiger kopiert. Über das Kontextmenü
+der Tabelle lässt sich außerdem die markierte Zeile kopieren.
 Beitragsart und Leiter-Tätigkeiten werden über zusätzliche NaMi-Abfragen
 ermittelt. Das Laden kann deshalb länger dauern.
 
-== Übertragungsvorschau
+== Umfang des easyVerein-Abgleichs
 
-Nach dem Laden ein Mitglied markieren und *Übertragungsvorschau* wählen.
-Die Vorschau zeigt die aus NaMi geladenen Daten einschließlich Eintrittsdatum,
-Adresse und ermittelter aktiver Stufen. Die Anzeige dient ausschließlich der
-Prüfung: Eine Übertragung nach easyVerein ist noch nicht verfügbar.
+Der Abgleich ist nur lesend; eine Übertragung nach easyVerein ist nicht
+verfügbar. Der angezeigte easyVerein-Status ergibt sich aus der DPSG-Mitgliedsnummer
+und dem Status des passenden easyVerein-Eintrags. Es werden keine Namen oder
+Adressen aus easyVerein in der GUI angezeigt.
 Insbesondere ist noch ungeklärt, wie bei einer Neuanlage der Mitgliederzugang
 und automatische Benachrichtigungen zuverlässig verhindert werden können.
 Der bestehende easyVerein-Abgleich berücksichtigt nur aktive Mitgliedschaften;
-ein `Nein` in der Vorschau ist keine Freigabe zur Neuanlage.
+`Keine aktive Mitgliedschaft gefunden` ist keine Freigabe zur Neuanlage.
 
 == Abgleich mit easyVerein
 
@@ -64,26 +73,33 @@ Antragsteller, künftigen Eintritte oder bereits ausgetretenen Mitglieder.
 Die easyVerein-Daten werden nur für den Abgleich abgerufen und nicht lokal
 gespeichert. Die Zuverlässigkeit hängt von den Leserechten des Schlüssels ab.
 
-Die Spalte *easyVerein* zeigt:
+Die Spalte *easyVerein-Status* und der gleichnamige Filter verwenden:
 
-* `Ja`: eine passende aktive Mitgliedschaft.
-* `Nein`: keine passende aktive Mitgliedschaft gefunden.
-* `Mehrdeutig`: dieselbe Nummer gehört zu mehreren aktiven oder hinsichtlich
-  des Eintrittsdatums ungeklärten Mitgliedschaften.
-* `Ungeklärt`: ein passender Eintrag hat kein Eintrittsdatum oder eine
+* `Aktive Mitgliedschaft gefunden`: eine passende aktive Mitgliedschaft.
+* `Keine aktive Mitgliedschaft gefunden`: kein aktiver Treffer für die Nummer.
+* `Mehrere Treffer`: mehrere easyVerein-Mitgliedschaften haben diese Nummer.
+* `Status nicht feststellbar`: ein Treffer hat kein Eintrittsdatum oder eine
   Feldzuordnung mit dieser Nummer hat keine lesbare Mitgliedsreferenz.
-* `Nicht geprüft`: noch kein erfolgreicher Abgleich oder kein aktives
-  NaMi-Mitglied.
+* `Noch nicht geprüft`: für ein aktives Mitglied mit Nummer liegt noch kein
+  erfolgreicher Abgleich vor.
+* `Mitgliedsnummer fehlt`: ein aktives NaMi-Mitglied hat keine Nummer, mit der
+  es abgeglichen werden könnte.
+* `Nicht abgeglichen (inaktiv)`: das NaMi-Mitglied ist nicht aktiv und wird
+  deshalb nicht mit easyVerein abgeglichen.
 
+Nach einem erfolgreichen Abgleich zeigt die Übersicht die Anzahl aktiver
+Mitglieder je Ergebnisstatus. *Nur Abweichungen* filtert auf `Keine aktive
+Mitgliedschaft gefunden`, `Mehrere Treffer`, `Status nicht feststellbar` und
+`Mitgliedsnummer fehlt`.
 Ein erneutes Laden der NaMi-Mitglieder oder Ersetzen des Schlüssels setzt die
-Abgleichsergebnisse zurück. Fehler beim Abruf werden nicht als `Nein` gewertet.
-Liefert easyVerein Feldzuordnungen ohne Mitgliedsreferenz, zeigt die App deren
-Anzahl in der Statuszeile. Die Daten und Zugriffsrechte sollten in easyVerein
-geprüft werden.
-Sind alle Mitgliederfilter aufgehoben (insbesondere Status `Alle`), erscheint
-für jede dieser Zuordnungen eine zusätzliche Zeile mit der DPSG-Nummer oder
-`(keine Nummer)` und der Feldzuordnungs-ID. Diese Zeilen sind keine bestätigten
-Mitgliedschaften; Namen und andere Mitgliedsdaten sind nicht bekannt.
+Abgleichsergebnisse zurück. Fehler beim Abruf werden nicht als `Keine aktive
+Mitgliedschaft gefunden` gewertet.
+Liefert easyVerein Feldzuordnungen ohne lesbare Mitgliedsreferenz, erscheinen
+sie im eigenen Tab *Feldzuordnungen ohne Mitglied*. Dort werden DPSG-Nummer
+oder `(keine Nummer)` und Feldzuordnungs-ID angezeigt. Diese Einträge sind
+keine bestätigten Mitgliedschaften; Namen und andere Mitgliedsdaten sind nicht
+bekannt. Die Daten und Zugriffsrechte sollten in easyVerein geprüft werden.
+Während längerer Abrufe zeigt die Oberfläche den laufenden Vorgang an.
 
 == Voraussetzungen und Start
 
