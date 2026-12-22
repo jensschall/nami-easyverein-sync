@@ -1,9 +1,25 @@
 = NaMi-easyVerein-Sync
 
-Ein lokales Python-Programm zum Anzeigen der Mitglieder der eigenen Gruppierung.
+== Kontext: DPSG und NaMi
+
+Die Deutsche Pfadfinder*innenschaft Sankt Georg (DPSG) ist ein katholischer
+Pfadfinder*innenverband. Die Mitglieder sind in lokalen Stämmen und
+Altersstufen wie Wölflings-, Jungpfadfinder-, Pfadfinder- und Roverstufe
+organisiert. Weitere Informationen bietet die offizielle
+https://dpsg.de/de/die-dpsg[Selbstdarstellung der DPSG].
+
+NaMi ist das Mitgliederverwaltungssystem der DPSG. Dieses Programm liest
+Mitglieds- und Tätigkeitsdaten aus NaMi und kann die DPSG-Mitgliedsnummern
+optional mit Einträgen in easyVerein abgleichen. Es verändert weder NaMi- noch
+easyVerein-Daten; eine Übertragung zwischen den Systemen ist nicht enthalten.
+
+== Funktionen
+
+Das lokale Python-Programm ist für Windows vorgesehen und zeigt die Mitglieder
+der eigenen Gruppierung an.
 Die Liste enthält Mitgliedsnummer, Name, Geburtsdatum, Beitragsart und Stufe.
-Die Spalte „Stufe“ zeigt zusätzlich „Leiter“, wenn eine Tätigkeit als LeiterIn
-in der eigenen Gruppierung aktuell aktiv ist.
+Die Spalte „Stufe“ zeigt zusätzlich „Leiter“, wenn eine Leitungstätigkeit in
+der eigenen Gruppierung aktuell aktiv ist.
 Sie lässt sich nach Name, Stufe, Status und Beitragsart filtern. Standardmäßig
 werden aktive Mitglieder angezeigt; für andere Status den Filter ändern.
 Um einen Zellinhalt zu kopieren, die Zeile markieren, mit der Maus auf die
@@ -71,8 +87,9 @@ Mitgliedschaften; Namen und andere Mitgliedsdaten sind nicht bekannt.
 
 == Voraussetzungen und Start
 
-Python 3.11 oder neuer, Git, Internetzugang und ein berechtigter NaMi-Zugang
-werden benötigt. Die Umgebung einmalig unter Windows im Programmverzeichnis
+Benötigt werden Python 3.11 oder neuer, Git, Internetzugang und ein
+berechtigter NaMi-Zugang. Für die empfohlene Einrichtung wird außerdem
+`uv` verwendet. Die Umgebung einmalig unter Windows im Programmverzeichnis
 einrichten:
 
 [source,powershell]
@@ -92,8 +109,10 @@ python -m venv .venv
 .\.venv\Scripts\python app.py
 ----
 
-PyNaMi wird direkt aus dem verlinkten Git-Repository installiert. Das
-gleichnamige PyPI-Paket ist ein anderes Projekt.
+https://github.com/sscholz93/pynami[PyNaMi] wird direkt aus seinem
+Git-Repository installiert. Das gleichnamige PyPI-Paket ist ein anderes
+Projekt. Die verwendete Bibliothek ist als Alpha gekennzeichnet; ihre
+Kompatibilität mit NaMi kann sich ändern.
 
 == Nutzung und Datenschutz
 
@@ -111,11 +130,13 @@ sie werden nicht als Datei gespeichert. Die Verbindung zu NaMi wird nach dem
 Abruf beendet. Nur Daten anzeigen, für die eine Berechtigung besteht.
 
 Eine Neuanlage von Mitgliedern und ein Dateiexport sind noch nicht enthalten.
-Die verwendete PyNaMi-Bibliothek dokumentiert die Neuanlage selbst noch als
-offene Funktion. Da die Bibliothek als Alpha gekennzeichnet ist, kann sich
-ihre Kompatibilität mit NaMi ändern.
+Auch die Neuanlage ist in der verwendeten PyNaMi-Bibliothek als offene
+Funktion dokumentiert.
 
 == Lizenz
 
-Dieses Projekt steht unter der MIT-Lizenz. Die Lizenzbedingungen stehen in
-`LICENSE`.
+Der Quellcode dieses Projekts steht unter der MIT-Lizenz. Die
+Lizenzbedingungen stehen in `LICENSE`. Abhängigkeiten haben eigene
+Lizenzbedingungen; insbesondere ist PyNaMi laut seinem Repository unter
+GPL-3.0 lizenziert. Vor einer Weitergabe des Programms sollte die
+Lizenzkompatibilität geprüft werden.
