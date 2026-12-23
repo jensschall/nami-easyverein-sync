@@ -2,12 +2,13 @@ import unittest
 from datetime import date
 from unittest.mock import MagicMock, patch
 
-from easyverein_service import (
-    AnlageDaten, AnlageFehler, EasyVereinFehler, EasyVereinStatus, FeldzuordnungOhneMitglied,
-    _referenz_id, _vergleichsdaten, gruppen_laden, mitglied_anlegen, mitgliedsnummern_laden,
+from nami_easyverein_sync.easyverein_service import (
+    AenderungsFehler, AnlageDaten, AnlageFehler, EasyVereinFehler, EasyVereinStatus, FeldzuordnungOhneMitglied,
+    _referenz_id, _vergleichsdaten, gruppen_laden, mitglied_anlegen, mitgliedsgruppen_laden,
+    kontakt_eindeutig_pruefen, mitgliedsaenderungen_schreiben, mitgliedsnummern_laden,
     schluessel_speichern,
 )
-from einstellungen import Gruppe
+from nami_easyverein_sync.einstellungen import Gruppe
 
 
 BASE = "https://easyverein.com/api/v3.0"
@@ -62,9 +63,100 @@ def anlage_session(*, kontakte=None, zuordnungen=None):
     return session
 
 
+class MitgliedsgruppenTests(unittest.TestCase):
+    def laden(self, daten):
+        session = MagicMock()
+        session.get.return_value = seite(daten)
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            result = mitgliedsgruppen_laden("test-token", 2, heute=date(2026, 12, 23))
+        return result, session
+
+    def test_alle_aktuellen_gruppen_mit_zuordnungs_id(self):
+        def eintrag(id_, name, start=None, end=None):
+            return {
+                "id": id_, "user_object": f"{BASE}/member/2",
+                "member_group": {"id": id_ + 10, "name": name},
+                "start": start, "end": end,
+            }
+
+        ergebnis, session = self.laden([
+            eintrag(1, "Stufe", "2020-01-01"),
+            eintrag(2, "Andere Gruppe"),
+            eintrag(3, "Abgelaufen", end="2026-12-23"),
+            eintrag(4, "Zukünftig", start="2026-12-24"),
+        ])
+        self.assertEqual([(z.id, z.gruppe.name) for z in ergebnis], [
+            (2, "Andere Gruppe"), (1, "Stufe"),
+        ])
+        self.assertEqual(ergebnis[1].beginn, date(2020, 1, 1))
+        self.assertEqual(session.get.call_args.kwargs["params"]["user_object"], 2)
+
+    def test_unlesbare_oder_fremde_zuordnung_wird_abgelehnt(self):
+        basis = {
+            "id": 1, "user_object": f"{BASE}/member/2",
+            "member_group": {"id": 11, "name": "Stufe"}, "start": None, "end": None,
+        }
+        for aenderung in (
+            {"user_object": f"{BASE}/member/3"},
+            {"member_group": {"id": 11}},
+            {"start": "ungültig"},
+            {"start": "2027-01-01", "end": "2026-01-01"},
+        ):
+            with self.subTest(aenderung=aenderung), self.assertRaises(EasyVereinFehler):
+                self.laden([{**basis, **aenderung}])
+        with self.assertRaises(EasyVereinFehler):
+            self.laden([basis, basis])
+
+
+class MitgliedsaenderungsTests(unittest.TestCase):
+    def test_nur_ausgewaehlte_felder_und_gruppen_schreiben(self):
+        session = MagicMock()
+        kontakt = MagicMock(status_code=200)
+        kontakt.json.return_value = {"id": 3}
+        entfernt = MagicMock(status_code=204)
+        hinzugefuegt = MagicMock(status_code=201)
+        hinzugefuegt.json.return_value = {"id": 99}
+        session.request.side_effect = [kontakt, entfernt, hinzugefuegt]
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            result = mitgliedsaenderungen_schreiben(
+                "token", 2, 3, {"vorname": "Anne"}, (20,), (1,),
+            )
+        self.assertEqual(len(result), 3)
+        aufrufe = session.request.call_args_list
+        self.assertEqual(aufrufe[0].args, ("PATCH", f"{BASE}/contact-details/3"))
+        self.assertEqual(aufrufe[0].kwargs["json"], {"first_name": "Anne"})
+        self.assertEqual(aufrufe[1].args, ("DELETE", f"{BASE}/member-group-assignment/20"))
+        self.assertEqual(aufrufe[2].kwargs["json"], {"user_object": 2, "member_group": 1})
+
+    def test_fehler_stoppt_nachfolgende_schritte(self):
+        session = MagicMock()
+        antwort = MagicMock(status_code=403)
+        session.request.return_value = antwort
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            with self.assertRaises(AenderungsFehler) as fehler:
+                mitgliedsaenderungen_schreiben("token", 2, 3, {"vorname": "Anne"}, (20,), (1,))
+        self.assertIn("403", str(fehler.exception))
+        self.assertEqual(session.request.call_count, 1)
+
+    def test_gemeinsam_genutzter_kontakt_sperrt_schreiben(self):
+        session = MagicMock()
+        session.get.return_value = seite([
+            {"id": 2, "contact_details": f"{BASE}/contact-details/3"},
+            {"id": 4, "contact_details": f"{BASE}/contact-details/3"},
+        ])
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            with self.assertRaisesRegex(EasyVereinFehler, "nicht eindeutig"):
+                kontakt_eindeutig_pruefen("token", 2, 3)
+        session.request.assert_not_called()
+
+
 class AnlageTests(unittest.TestCase):
     def ausfuehren(self, session, daten=None):
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             return mitglied_anlegen("test-token", daten or anlage_daten())
 
@@ -87,7 +179,7 @@ class AnlageTests(unittest.TestCase):
     def test_anlage_meldet_pruefung_und_schreibschritte(self):
         session = anlage_session()
         fortschritt = []
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             mitglied_anlegen("test-token", anlage_daten(), fortschritt=fortschritt.append)
         self.assertIn("Dubletten", fortschritt[0])
@@ -224,7 +316,7 @@ class EasyVereinTests(unittest.TestCase):
             seite([{"id": 7, "name": "Andere Nummer", "kind": "e"}]),
             seite([]), seite([]),
         ]
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             mitgliedsnummern_laden("test-token", feldname="Andere Nummer")
         self.assertEqual(session.get.call_args_list[0].kwargs["params"]["name"], "Andere Nummer")
@@ -235,7 +327,7 @@ class EasyVereinTests(unittest.TestCase):
             seite([{"id": 2, "name": "Rover"}], f"{BASE}/member-group?page=2"),
             seite([{"id": 1, "name": "Rover"}]),
         ]
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             result = gruppen_laden("test-token")
         self.assertEqual(result, [Gruppe(1, "Rover"), Gruppe(2, "Rover")])
@@ -248,13 +340,13 @@ class EasyVereinTests(unittest.TestCase):
             with self.subTest(daten=daten):
                 session = MagicMock()
                 session.get.return_value = seite(daten)
-                with patch("easyverein_service.requests.Session") as factory:
+                with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
                     factory.return_value.__enter__.return_value = session
                     with self.assertRaises(EasyVereinFehler):
                         gruppen_laden("test-token")
 
     def test_schluessel_wird_im_windows_speicher_abgelegt(self):
-        with patch("easyverein_service.WinVaultKeyring") as vault:
+        with patch("nami_easyverein_sync.easyverein_service.WinVaultKeyring") as vault:
             schluessel_speichern("test-token")
         vault.return_value.set_password.assert_called_once_with(
             "NaMi-Mitgliederliste", "easyVerein-API", "test-token"
@@ -272,7 +364,7 @@ class EasyVereinTests(unittest.TestCase):
                    zuordnung(4, "333"), zuordnung(5, "444"), zuordnung(6, "456"),
                    zuordnung(7, "555")]),
         ]
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             result = mitgliedsnummern_laden("test-token", date(2026, 12, 22))
         self.assertEqual(result.status, {
@@ -299,7 +391,7 @@ class EasyVereinTests(unittest.TestCase):
                         {"member_group": f"{BASE}/member-group/4", "start": None, "end": None}
                     ]}]),
         ]
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             result = mitgliedsnummern_laden(
                 "test-token", date(2026, 12, 22), nummern={"123", "456"}
@@ -329,7 +421,7 @@ class EasyVereinTests(unittest.TestCase):
                     seite([{**mitglied(1),
                             "contact_details": {"first_name": None}, "member_groups": gruppen}]),
                 ]
-                with patch("easyverein_service.requests.Session") as factory:
+                with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
                     factory.return_value.__enter__.return_value = session
                     if fehler:
                         with self.assertRaises(EasyVereinFehler):
@@ -375,7 +467,7 @@ class EasyVereinTests(unittest.TestCase):
                     seite([mitglied(1)]),
                     seite(zuordnungen),
                 ]
-                with patch("easyverein_service.requests.Session") as factory:
+                with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
                     factory.return_value.__enter__.return_value = session
                     result = mitgliedsnummern_laden("test-token", nummern={"123", "456"})
                 self.assertEqual(set(result.status.values()), {EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR})
@@ -392,7 +484,7 @@ class EasyVereinTests(unittest.TestCase):
                     seite([zuordnung(1, "123")]),
                     seite(daten),
                 ]
-                with patch("easyverein_service.requests.Session") as factory:
+                with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
                     factory.return_value.__enter__.return_value = session
                     with self.assertRaises(EasyVereinFehler):
                         mitgliedsnummern_laden("test-token", date(2026, 12, 22), nummern={"123"})
@@ -406,7 +498,7 @@ class EasyVereinTests(unittest.TestCase):
             seite([{**mitglied(1), "contact_details": {}, "member_groups": []}]),
             seite([{"id": 4}], refresh="true"),
         ]
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             result = mitgliedsnummern_laden(
                 "test-token", nummern={"123"}, gruppen_ids={4, 5}
@@ -422,7 +514,7 @@ class EasyVereinTests(unittest.TestCase):
             seite([], refresh="False"),
             seite([]),
         ]
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             result = mitgliedsnummern_laden("test-token")
         self.assertIsNone(result.erneuerung_empfohlen)
@@ -430,7 +522,7 @@ class EasyVereinTests(unittest.TestCase):
     def test_falsche_felddefinition_nicht_als_leere_liste_werten(self):
         session = MagicMock()
         session.get.return_value = seite([])
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             with self.assertRaisesRegex(EasyVereinFehler, "nicht eindeutig"):
                 mitgliedsnummern_laden("test-token")
@@ -442,7 +534,7 @@ class EasyVereinTests(unittest.TestCase):
                 session.get.return_value = seite([
                     {"id": feld_id, "name": "DPSG Mitglieds-Nr.", "kind": "e"},
                 ])
-                with patch("easyverein_service.requests.Session") as factory:
+                with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
                     factory.return_value.__enter__.return_value = session
                     with self.assertRaisesRegex(EasyVereinFehler, "nicht eindeutig"):
                         mitgliedsnummern_laden("test-token")
@@ -454,7 +546,7 @@ class EasyVereinTests(unittest.TestCase):
             seite([{"id": 7, "name": "DPSG Mitglieds-Nr.", "kind": "e"}]),
             seite([mitglied(True)]),
         ]
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             with self.assertRaisesRegex(EasyVereinFehler, "Mitglieds-IDs"):
                 mitgliedsnummern_laden("test-token")
@@ -463,7 +555,7 @@ class EasyVereinTests(unittest.TestCase):
     def test_ungueltiger_eintrag_in_ergebnisliste_wird_abgelehnt(self):
         session = MagicMock()
         session.get.return_value = seite(["kein Mitgliedsobjekt"])
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             with self.assertRaisesRegex(EasyVereinFehler, "unerwartetes Format"):
                 mitgliedsnummern_laden("test-token")
@@ -472,7 +564,7 @@ class EasyVereinTests(unittest.TestCase):
     def test_fremde_folgeseite_wird_nicht_aufgerufen(self):
         session = MagicMock()
         session.get.return_value = seite([], "https://example.org/api/v3.0/custom-field?page=2")
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             with self.assertRaisesRegex(EasyVereinFehler, "Folgeseite"):
                 mitgliedsnummern_laden("test-token")
@@ -485,7 +577,7 @@ class EasyVereinTests(unittest.TestCase):
             seite([mitglied(1)]),
             seite([zuordnung(1, "123", feld=8)]),
         ]
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             with self.assertRaisesRegex(EasyVereinFehler, "anderen Feld"):
                 mitgliedsnummern_laden("test-token")
@@ -502,7 +594,7 @@ class EasyVereinTests(unittest.TestCase):
             seite([mitglied(1)]),
             seite([zuordnung(1, "123"), *ohne_mitglied]),
         ]
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             result = mitgliedsnummern_laden("test-token")
         self.assertEqual(result.status, {
@@ -523,7 +615,7 @@ class EasyVereinTests(unittest.TestCase):
             seite([mitglied(1)]),
             seite([{**zuordnung(1, "123"), "user_object": "https://example.org/member/1"}]),
         ]
-        with patch("easyverein_service.requests.Session") as factory:
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             with self.assertRaises(EasyVereinFehler):
                 mitgliedsnummern_laden("test-token")

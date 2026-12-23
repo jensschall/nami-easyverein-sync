@@ -16,4 +16,4 @@ jobs:
         with:
           python-version: "3.11"
       - run: uv sync
-      - run: uv run python -m unittest discover -v
+      - run: uv run python -m unittest discover -s tests -v

@@ -11,7 +11,9 @@ https://dpsg.de/de/die-dpsg[Selbstdarstellung der DPSG].
 NaMi ist das Mitgliederverwaltungssystem der DPSG. Dieses Programm liest
 Mitglieds- und Tätigkeitsdaten aus NaMi und kann Mitgliedschaft und ausgewählte
 Mitgliedsdaten optional mit easyVerein vergleichen. Aktive NaMi-Mitglieder
-können nach Prüfung einzeln in easyVerein angelegt werden. NaMi wird nicht verändert.
+können nach Prüfung einzeln in easyVerein angelegt werden. Abweichende
+Mitgliedsdaten können nach ausdrücklicher Auswahl in NaMi und/oder easyVerein
+geändert werden.
 
 == Voraussetzungen und Start
 
@@ -26,7 +28,8 @@ uv sync
 ----
 
 Anschließend die Anwendung per Doppelklick auf `start-nami-easyverein-sync.bat` starten.
-Alternativ ist der Start mit `uv run python app.py` möglich.
+Alternativ ist der Start mit `uv run python app.py` oder
+`uv run python -m nami_easyverein_sync` möglich.
 
 Einrichtung und Start ohne `uv`:
 
@@ -49,9 +52,9 @@ Kompatibilität mit NaMi kann sich ändern.
 . Für den easyVerein-Abgleich unter *Einstellungen* den
   *API-Schlüssel speichern / ersetzen* und den Namen des individuellen
   Mitgliedsnummernfelds prüfen. Standard ist `DPSG Mitglieds-Nr.`.
-. Für den vollständigen Stufenvergleich über *Gruppen aus easyVerein laden*
-  jeder NaMi-Altersstufe eine eigene Mitgliedergruppe zuordnen. Nicht
-  zugeordnete Stufen werden als nicht prüfbar angezeigt.
+. Für den vollständigen Gruppenvergleich über *Gruppen aus easyVerein laden*
+  jeder NaMi-Altersstufe und *Leiter* eine eigene Mitgliedergruppe zuordnen.
+  Fehlende Zuordnungen werden als nicht prüfbar angezeigt.
 . Änderungen am Feldnamen und an den Zuordnungen mit *Feldname und
   Zuordnungen speichern* übernehmen. Zugangsdaten werden beim jeweiligen
   Speichern sofort übernommen.
@@ -62,8 +65,9 @@ Informationen zur Entwicklung stehen in link:CONTRIBUTING.md[CONTRIBUTING.md].
 
 == Funktionen
 
-Das lokale Python-Programm ist für Windows vorgesehen und zeigt die Mitglieder
-der eigenen Gruppierung an. Die Tabellenüberschriften `NaMi-…` kennzeichnen
+Das lokale Python-Programm ist für Windows vorgesehen und lädt nur aktive
+NaMi-Mitglieder der eigenen Gruppierung. Inaktive Mitglieder erscheinen nicht
+in der Tabelle; ihre Detaildaten werden nicht geladen. Die Tabellenüberschriften `NaMi-…` kennzeichnen
 abgerufene NaMi-Mitgliedsdaten. *easyVerein-Status* zeigt die Zuordnung anhand
 der DPSG-Mitgliedsnummer; *Datenvergleich* zeigt getrennt, ob die vereinbarten
 Angaben übereinstimmen.
@@ -80,10 +84,14 @@ lassen sie sich wieder einblenden; die Auswahl gilt bis zum Programmende.
 Die Mitgliedsliste lässt sich nach NaMi-Name, easyVerein-Status und
 Datenvergleich filtern;
 weitere Filter für NaMi-Stufe, NaMi-Status und NaMi-Beitragsart erscheinen bei
-Bedarf unter *Weitere Filter anzeigen*. Standardmäßig werden aktive Mitglieder
-angezeigt; für andere Status den NaMi-Status-Filter ändern. Die
+Bedarf unter *Weitere Filter anzeigen*. Der NaMi-Status-Filter kann nur die
+geladenen aktiven Mitglieder anzeigen. Die
 Spaltenüberschriften sortieren die Liste. Über *Filter zurücksetzen* lassen
 sich alle Filter auf einmal entfernen.
+Direkt über der Mitgliedertabelle stehen die Aktionen *In easyVerein anlegen*
+und *Abweichungen bearbeiten* für das jeweils ausgewählte Mitglied. Für ein
+eindeutig zugeordnetes aktives Mitglied mit Abweichungen öffnet
+*Abweichungen bearbeiten* einen gesonderten Dialog zur gezielten Änderung.
 Mit `Strg+F` wird das Suchfeld des aktuellen Tabellenreiters aktiviert.
 In beiden Tabellen kopiert `Strg+C` die Zelle unter dem Mauszeiger, wenn sie
 zur markierten Zeile gehört. Über das Kontextmenü, auch per `Umschalt+F10`,
@@ -103,12 +111,16 @@ Der bestehende easyVerein-Abgleich berücksichtigt nur aktive Mitgliedschaften;
 
 Für eindeutig zugeordnete aktive Mitglieder vergleicht das Programm Vorname,
 Nachname, Geburtsdatum, Straße und Hausnummer, Postleitzahl, Ort,
-Eintrittsdatum sowie die vier Altersstufen. Das NaMi-Stufenfeld und aktive
-Tätigkeitsstufen werden gemeinsam mit den zugeordneten easyVerein-Gruppen
-verglichen. Bei easyVerein werden nur Gruppenzuordnungen berücksichtigt, deren
-Beginn erreicht und deren Enddatum noch nicht erreicht ist. Andere Gruppen
-und die Leitungstätigkeit werden nicht verglichen.
-Fehlende, mehrfach vergebene oder nicht lesbare Stufenzuordnungen werden als
+Eintrittsdatum sowie die relevanten Gruppenzuordnungen. Bei Mitgliedern mit
+NaMi-Stufe *Leiter* oder aktiver Leitungstätigkeit wird ausschließlich die
+zugeordnete easyVerein-Leitergruppe verglichen; Altersstufen sind für diese
+Mitglieder im Vergleich nicht relevant. Bei allen anderen Mitgliedern werden
+die vier Altersstufen aus NaMi-Stufenfeld und aktiven Tätigkeitsstufen verglichen.
+Eine zusätzliche easyVerein-Leitergruppe wird bei ihnen nicht bewertet.
+Bei easyVerein werden nur Gruppenzuordnungen berücksichtigt, deren Beginn
+erreicht und deren Enddatum noch nicht erreicht ist. Andere Gruppen werden
+nicht verglichen.
+Fehlende, mehrfach vergebene oder nicht lesbare Gruppenzuordnungen werden als
 nicht prüfbar angezeigt; vorhandene eindeutige Zuordnungen werden trotzdem
 geprüft.
 
@@ -160,8 +172,6 @@ Die Spalte *easyVerein-Status* und der gleichnamige Filter verwenden:
   erfolgreicher Abgleich vor.
 * `Mitgliedsnummer fehlt`: ein aktives NaMi-Mitglied hat keine Nummer, mit der
   es abgeglichen werden könnte.
-* `Nicht abgeglichen (inaktiv)`: das NaMi-Mitglied ist nicht aktiv und wird
-  deshalb nicht mit easyVerein abgeglichen.
 
 Die zusätzliche Spalte *Datenvergleich* unterscheidet `Stimmen überein`,
 `Abweichungen`, `Nicht vollständig prüfbar` und `Nicht verglichen`.
@@ -191,6 +201,76 @@ Die Daten und Zugriffsrechte sollten in easyVerein geprüft werden.
 Während längerer Abrufe zeigt die Oberfläche den laufenden Vorgang an.
 Bei einer ungültigen Referenz nennt die Fehlermeldung den Referenztyp und
 die Art des Formatfehlers, ohne die URL oder eine Mitglieds-ID anzuzeigen.
+
+== Abweichungen bearbeiten
+
+[IMPORTANT]
+====
+Die Bearbeitung wurde automatisiert mit simulierten API-Antworten getestet.
+Ein vollständiger Praxistest mit echten Änderungen und die fachliche Freigabe
+stehen noch aus. Die tatsächliche Schreibunterstützung, Berechtigungen und
+das Verhalten bei leeren Datumswerten sind in beiden Systemen noch nicht
+praktisch bestätigt.
+====
+
+Die Bearbeitung ist optional und schreibt unmittelbar in die ausgewählten
+Systeme. Für NaMi ist ein Zugang mit den erforderlichen Schreibrechten nötig.
+In easyVerein benötigt der API-Schlüssel zusätzlich zu den Leserechten
+Schreibrechte für Kontakte, Mitglieder und gegebenenfalls Mitgliedergruppen.
+Es werden nur eindeutig zugeordnete aktive Mitglieder bearbeitet.
+
+. Nach dem Laden und Abgleichen ein Mitglied mit Abweichungen auswählen und
+  *Abweichungen bearbeiten* öffnen. Die Daten und aktuellen easyVerein-Gruppen
+  werden für den Dialog erneut geladen. Die Reiter *Mitgliedsdaten* und
+  *Gruppenzuordnungen* trennen die beiden Bereiche. Die Anzahl ausgewählter
+  Änderungen bleibt unten sichtbar. Der Ladefortschritt zeigt, welches System
+  gerade geprüft wird.
+. Pro abweichendem Feld einen vorhandenen Wert aus NaMi oder easyVerein oder
+  *Neuer Wert* wählen und ausdrücklich ankreuzen, in welchen Systemen er
+  geändert werden soll. Mit *Nicht ändern* lässt sich die Wertauswahl zurücksetzen;
+  dafür darf kein Zielsystem markiert sein. Nicht ausgewählte Felder bleiben unbearbeitet.
+  Nicht lesbare Felder können nicht geändert werden.
+. Bei Bedarf aktuelle easyVerein-Gruppenzuordnungen ausdrücklich zum Löschen
+  auswählen oder eindeutig zugeordnete fehlende Stufen- beziehungsweise
+  Leitergruppen hinzufügen.
+  Die Vergleichstabelle zeigt für jede relevante Zuordnung NaMi-Wert, zugeordnete
+  easyVerein-Gruppe, Vergleichsergebnis und verfügbare Aktion. Nicht prüfbare
+  Zuordnungen werden mit Begründung angezeigt. Bei Leitung wird nur die
+  Leitergruppe als Vergleich und Hinzufügevorschlag angezeigt.
+  Aktuelle Zuordnungen lassen sich nach Gruppennamen filtern; auch ausgeblendete
+  Auswahlen bleiben erhalten und erscheinen in der Vorschau.
+  Alle anderen Gruppen bleiben erhalten. NaMi-Stufen und -Tätigkeiten werden
+  nicht verändert. Das Löschen entfernt die jeweilige Gruppenzuordnung; je nach
+  easyVerein-Verhalten kann sie im Papierkorb liegen.
+. *Änderungen prüfen* zeigt die ausgewählten Änderungen für jedes Zielsystem.
+  Erst nach Bestätigung wird geschrieben. Das Leeren eines vorhandenen Werts
+  erfordert eine zusätzliche Bestätigung. *Abbrechen* schreibt nichts.
+
+NaMi-Eintritt und easyVerein-Vereinsbeitritt können unterschiedliche fachliche
+Ereignisse darstellen. Ihre Angleichung muss im Einzelfall geprüft werden.
+Ein leerer oder zukünftiger Vereinsbeitritt kann den Status der
+easyVerein-Mitgliedschaft verändern.
+
+Unmittelbar vor dem Schreiben liest das Programm beide Systeme erneut. Hat sich
+die Momentaufnahme geändert, wird nicht geschrieben; die erkennbaren Änderungen
+werden angezeigt und der Dialog muss neu geöffnet werden. Kontaktänderungen
+werden gesperrt, wenn der easyVerein-Kontakt mehreren sichtbaren Mitgliedern
+zugeordnet ist. Die Vollständigkeit der sichtbaren Datensätze hängt von den
+Rechten des Schlüssels ab. Die Prüfung kann gleichzeitige Änderungen zwischen
+Abruf und Schreiben nicht vollständig ausschließen.
+
+Die Systeme bieten keine gemeinsame Transaktion. Bei einem Fehler oder Timeout
+stoppt das Programm und zeigt bestätigte sowie fehlgeschlagene oder unklare
+Schritte. Schreibanfragen werden nicht automatisch wiederholt und Änderungen
+nicht automatisch rückgängig gemacht. Nach erfolgreichen Schreibschritten
+prüft das Programm beide Systeme erneut. Bei einem Schreibfehler erfolgt diese
+Nachprüfung nicht unmittelbar. Nach dem Schließen des Dialogs versucht das
+Programm, die Mitglieder und den Abgleich neu zu laden; auch dieser Abruf kann
+fehlschlagen. Vor einem erneuten Versuch den tatsächlichen Zustand in beiden
+Systemen prüfen. Ein erfolgreicher Abschluss setzt voraus, dass die ausgewählten
+Zielwerte und Gruppenänderungen nach dem Schreiben bestätigt werden konnten.
+Nicht ausgewählte Abweichungen oder nicht prüfbare Angaben können bestehen
+bleiben.
 
 == Mitglied in easyVerein anlegen
 
@@ -238,12 +318,14 @@ easyVerein-Mitglieder und Feldzuordnungen auf die DPSG-Nummer sowie alle
 Kontakte auf gleichen Vor- und Nachnamen, auch für den ursprünglich aus NaMi
 übernommenen Namen. Der Namensvergleich ignoriert Groß-/Kleinschreibung und
 äußere Leerzeichen. Bereits vorhandene inaktive Mitglieder, Anträge und
-Kontakte ohne Mitglied können die Anlage ebenfalls sperren. Erkennbar nicht lesbare oder
-leere Kontaktnamen, unlesbare Feldzuordnungen und unvollständige Berechtigungen
-verhindern eine zuverlässige Prüfung und damit die Anlage. Die Prüfung
-kann gleichzeitige Änderungen durch andere Personen nicht ausschließen.
-Auch die Vollständigkeit der für den Schlüssel sichtbaren Einträge lässt sich
-nicht sicher feststellen; die Leserechte müssen in easyVerein geprüft werden.
+Kontakte ohne Mitglied können die Anlage ebenfalls sperren. Bei erkennbar
+nicht lesbaren oder leeren Kontaktnamen, unlesbaren Feldzuordnungen oder
+abgelehnten Abfragen bricht die Vorprüfung ab. Fehlende Berechtigungen können
+aber Datensätze unsichtbar machen, ohne dass dies erkannt wird; dadurch können
+Dubletten übersehen werden. Die Vollständigkeit der für den Schlüssel
+sichtbaren Einträge lässt sich nicht sicher feststellen; die Leserechte müssen
+in easyVerein geprüft werden. Die Prüfung kann gleichzeitige Änderungen durch
+andere Personen nicht ausschließen.
 
 Fehler bei der Prüfung vor dem Schreiben werden im offenen Dialog angezeigt;
 die Eingaben bleiben zur Korrektur erhalten. Die Anlage besteht aus mehreren
@@ -260,21 +342,28 @@ Programm den lesenden Abgleich erneut.
 
 Über *Einstellungen* werden die NaMi-Zugangsdaten, der easyVerein-API-Schlüssel
 und der Name des individuellen Mitgliedsnummernfelds verwaltet. Zusätzlich
-kann jeder der vier NaMi-Altersstufen optional eine easyVerein-Mitgliedergruppe
-zugeordnet werden. Über *Gruppen aus easyVerein laden* werden vorhandene
-Gruppen zur Auswahl abgerufen; der API-Schlüssel benötigt dafür Leserechte für
-Mitgliedergruppen. Pro Stufe kann höchstens eine Gruppe ausgewählt werden.
+kann jeder der vier NaMi-Altersstufen und *Leiter* optional eine
+easyVerein-Mitgliedergruppe zugeordnet werden. Über *Gruppen aus easyVerein laden*
+werden vorhandene Gruppen zur Auswahl abgerufen; der API-Schlüssel benötigt
+dafür Leserechte für Mitgliedergruppen. Pro Zuordnung kann höchstens eine Gruppe
+ausgewählt werden.
 Mit *Keine Zuordnung* lässt sich eine Zuordnung entfernen. Beim erneuten
 Gruppenabruf werden nicht mehr verfügbare Zuordnungen gekennzeichnet; sie
 bleiben erhalten und können geändert oder entfernt werden.
 
 Zugangsdaten werden beim jeweiligen Speichern sofort übernommen. Mit
 *Feldname und Zuordnungen speichern* werden diese Einstellungen in
-`einstellungen.json` im Projektverzeichnis gespeichert. Die Datei enthält
-den Feldnamen sowie IDs und Namen der zugeordneten Gruppen, aber keine
-Zugangsdaten. Sie wird nicht in Git aufgenommen. Ein geänderter Feldname oder
-eine geänderte Stufenzuordnung setzt den letzten Abgleich zurück und wird beim
-nächsten Abgleich verwendet.
+`einstellungen.json` gespeichert. Bei der oben beschriebenen Einrichtung mit
+`uv sync` liegt die Datei im Projektverzeichnis; bei der nicht-editierbaren
+Installation mit `pip install .` liegt sie unter
+`.venv\Lib\site-packages\einstellungen.json`. Beim Wechsel des Installationswegs
+prüfen, welche Datei die aktuellen Einstellungen enthält, und sie bei Bedarf
+vor dem nächsten Start an den anderen Speicherort kopieren. Eine dort bereits
+vorhandene Datei nicht ungeprüft überschreiben.
+Die Datei enthält den Feldnamen sowie IDs und Namen der zugeordneten Gruppen,
+aber keine Zugangsdaten. Sie wird nicht in Git aufgenommen. Ein geänderter
+Feldname oder eine geänderte Stufenzuordnung setzt den letzten Abgleich zurück
+und wird beim nächsten Abgleich verwendet.
 Beim Schließen mit ungespeicherten Änderungen können diese gespeichert oder
 verworfen werden; alternativ lässt sich das Schließen abbrechen.
 Die Gruppenzuordnungen werden für den lesenden Stufenvergleich und als
@@ -291,7 +380,7 @@ Nach dem Ersetzen werden die angezeigten Mitglieder und Abgleichsergebnisse
 zurückgesetzt und müssen erneut geladen werden.
 Die geladenen NaMi-Mitgliedsdaten bleiben bis zum Schließen des Programms im
 Arbeitsspeicher; sie werden nicht als Datei gespeichert. Die Verbindung zu
-NaMi wird nach dem Abruf beendet. Nur Daten anzeigen, für die eine
+NaMi wird nach dem jeweiligen Vorgang beendet. Nur Daten anzeigen, für die eine
 Berechtigung besteht.
 
 Ein Dateiexport ist nicht enthalten.

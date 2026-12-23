@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import requests
 from keyring.backends.Windows import WinVaultKeyring
 
-from einstellungen import STANDARD_FELD, Gruppe
+from .einstellungen import STANDARD_FELD, Gruppe
 
 _BASE_URL = "https://easyverein.com/api/v3.0"
 _SERVICE = "NaMi-Mitgliederliste"
@@ -49,6 +49,16 @@ class EasyVereinMitglied:
     ort: str = ""
     gruppen_ids: frozenset[int] | None = None
     unbekannte_felder: frozenset[str] = frozenset()
+    id: int | None = None
+    kontakt_id: int | None = None
+
+
+@dataclass(frozen=True)
+class AktuelleGruppenzuordnung:
+    id: int
+    gruppe: Gruppe
+    beginn: date | None
+    ende: date | None
 
 
 @dataclass(frozen=True)
@@ -86,6 +96,20 @@ class AnlageFehler(EasyVereinFehler):
     def __init__(self, meldung: str, schreibversuch: bool = False):
         super().__init__(meldung)
         self.schreibversuch = schreibversuch
+
+
+class AenderungsFehler(EasyVereinFehler):
+    """Ein Schreibschritt ist fehlgeschlagen oder sein Ergebnis ist unklar."""
+
+    def __init__(self, schritt: str, abgeschlossen: tuple[str, ...], status: int | None = None):
+        hinweis = f" HTTP {status}." if status is not None else ""
+        super().__init__(
+            f"Der Schritt „{schritt}“ ist fehlgeschlagen oder sein Ergebnis ist unklar.{hinweis} "
+            f"Bestätigte easyVerein-Schritte: {', '.join(abgeschlossen) or 'keine'}. "
+            "Bitte beide Systeme vor einem erneuten Versuch neu einlesen."
+        )
+        self.schritt = schritt
+        self.abgeschlossen = abgeschlossen
 
 
 def _anlage_vorpruefen(
@@ -436,6 +460,7 @@ def _vergleichsdaten(mitglied: Mapping[str, Any], heute: date) -> EasyVereinMitg
         eintrittsdatum=datum(mitglied.get("join_date")),
         strasse=text("street"), plz=text("zip"), ort=text("city"),
         gruppen_ids=gruppen_ids, unbekannte_felder=frozenset(unbekannt),
+        id=mitglied.get("id"), kontakt_id=kontakt.get("id"),
     )
 
 
@@ -455,6 +480,170 @@ def gruppen_laden(schluessel: str) -> list[Gruppe]:
         ids.add(id_)
         gruppen.append(Gruppe(id_, name))
     return sorted(gruppen, key=lambda gruppe: (gruppe.name.casefold(), gruppe.id))
+
+
+def mitgliedsgruppen_laden(
+    schluessel: str, mitglied_id: int, *, heute: date | None = None,
+) -> tuple[AktuelleGruppenzuordnung, ...]:
+    """Lädt eindeutig lesbare, aktuell gültige Gruppenzuordnungen eines Mitglieds."""
+    if type(mitglied_id) is not int or mitglied_id <= 0:
+        raise ValueError("Die easyVerein-Mitglieds-ID ist ungültig.")
+    heute = heute or date.today()
+    with requests.Session() as session:
+        session.headers.update({"Authorization": f"Bearer {schluessel}"})
+        daten, _ = _seiten(session, "member-group-assignment", {
+            "query": "{id,user_object,member_group{id,name},start,end}",
+            "user_object": mitglied_id,
+        })
+    zuordnungen = []
+    ids = set()
+    for eintrag in daten:
+        id_ = eintrag.get("id")
+        gruppe = eintrag.get("member_group")
+        if (type(id_) is not int or id_ <= 0 or id_ in ids
+                or not isinstance(gruppe, Mapping)
+                or type(gruppe.get("id")) is not int or gruppe["id"] <= 0
+                or not isinstance(gruppe.get("name"), str) or not gruppe["name"].strip()
+                or not {"start", "end"}.issubset(eintrag)):
+            raise EasyVereinFehler("Eine easyVerein-Gruppenzuordnung ist nicht eindeutig lesbar.")
+        if _referenz_id(eintrag.get("user_object"), "member") != mitglied_id:
+            raise EasyVereinFehler("Eine Gruppenzuordnung gehört zu einem anderen Mitglied.")
+        ids.add(id_)
+        try:
+            beginn, ende = (
+                date.fromisoformat(wert) if wert is not None else None
+                for wert in (eintrag["start"], eintrag["end"])
+            )
+        except (TypeError, ValueError) as fehler:
+            raise EasyVereinFehler("Ein Gruppenzeitraum ist ungültig.") from fehler
+        if beginn is not None and ende is not None and beginn > ende:
+            raise EasyVereinFehler("Ein Gruppenzeitraum ist ungültig.")
+        if (beginn is None or beginn <= heute) and (ende is None or heute < ende):
+            zuordnungen.append(AktuelleGruppenzuordnung(
+                id_, Gruppe(gruppe["id"], gruppe["name"]), beginn, ende,
+            ))
+    return tuple(sorted(zuordnungen, key=lambda z: (z.gruppe.name.casefold(), z.id)))
+
+
+def einzelmitglied_laden(schluessel: str, mitglied_id: int) -> EasyVereinMitglied:
+    """Lädt Vergleichsdaten auch dann, wenn das Mitglied nicht mehr aktiv ist."""
+    if type(mitglied_id) is not int or mitglied_id <= 0:
+        raise ValueError("Die easyVerein-Mitglieds-ID ist ungültig.")
+    with requests.Session() as session:
+        session.headers.update({"Authorization": f"Bearer {schluessel}"})
+        daten, _ = _seiten(session, "member", {
+            "id__in": str(mitglied_id),
+            "query": "{id,join_date,resignation_date,is_application,"
+                     "member_groups{member_group,start,end},"
+                     "contact_details{first_name,family_name,date_of_birth,street,zip,city,id}}",
+        })
+    if len(daten) != 1 or daten[0].get("id") != mitglied_id:
+        raise EasyVereinFehler("Das easyVerein-Mitglied ist nicht eindeutig lesbar.")
+    return _vergleichsdaten(daten[0], date.today())
+
+
+def kontakt_eindeutig_pruefen(schluessel: str, mitglied_id: int, kontakt_id: int) -> None:
+    """Verhindert Änderungen an einem Kontakt, der mehreren Mitgliedern zugeordnet ist."""
+    if any(type(id_) is not int or id_ <= 0 for id_ in (mitglied_id, kontakt_id)):
+        raise ValueError("Die Mitglieds- oder Kontakt-ID ist ungültig.")
+    with requests.Session() as session:
+        session.headers.update({"Authorization": f"Bearer {schluessel}"})
+        mitglieder, _ = _seiten(session, "member", {"query": "{id,contact_details}"})
+    ids = set()
+    zugeordnet = []
+    for mitglied in mitglieder:
+        id_ = mitglied.get("id")
+        if type(id_) is not int or id_ <= 0 or id_ in ids or "contact_details" not in mitglied:
+            raise EasyVereinFehler("Die Kontaktzuordnungen sind nicht vollständig lesbar.")
+        ids.add(id_)
+        referenz = mitglied["contact_details"]
+        if referenz is not None and _referenz_id(referenz, "contact-details") == kontakt_id:
+            zugeordnet.append(id_)
+    if zugeordnet != [mitglied_id]:
+        raise EasyVereinFehler(
+            "Der Kontakt ist nicht eindeutig einem Mitglied zugeordnet; Änderungen sind gesperrt."
+        )
+
+
+_KONTAKTFELDER = {
+    "vorname": "first_name", "nachname": "family_name", "geburtsdatum": "date_of_birth",
+    "strasse": "street", "plz": "zip", "ort": "city",
+}
+
+
+def mitgliedsaenderungen_schreiben(
+    schluessel: str, mitglied_id: int, kontakt_id: int,
+    aenderungen: dict[str, str | date | None], entfernen: tuple[int, ...],
+    hinzufuegen: tuple[int, ...], *, fortschritt: Callable[[str], None] | None = None,
+) -> tuple[str, ...]:
+    """Führt ausdrücklich ausgewählte easyVerein-Schritte ohne Wiederholung aus."""
+    if (any(type(id_) is not int or id_ <= 0
+            for id_ in (mitglied_id, kontakt_id, *entfernen, *hinzufuegen))
+            or len(set(entfernen)) != len(entfernen)
+            or len(set(hinzufuegen)) != len(hinzufuegen)
+            or not set(aenderungen).issubset({*_KONTAKTFELDER, "eintrittsdatum"})):
+        raise ValueError("Die easyVerein-Änderungen sind ungültig.")
+    kontakt: dict[str, str | None] = {}
+    mitglied: dict[str, str | None] = {}
+    for feld, wert in aenderungen.items():
+        if feld in ("geburtsdatum", "eintrittsdatum"):
+            if wert is not None and type(wert) is not date:
+                raise ValueError("Ein easyVerein-Datum ist ungültig.")
+            datenwert = wert.isoformat() if wert is not None else None
+        elif isinstance(wert, str):
+            datenwert = wert.strip()
+            maximum = {"vorname": 128, "nachname": 128, "strasse": 128, "plz": 20, "ort": 100}[feld]
+            if len(datenwert) > maximum:
+                raise ValueError(f"{feld} darf höchstens {maximum} Zeichen enthalten.")
+        else:
+            raise ValueError("Ein easyVerein-Textfeld ist ungültig.")
+        if feld == "eintrittsdatum":
+            mitglied["join_date"] = datenwert
+        else:
+            kontakt[_KONTAKTFELDER[feld]] = datenwert
+    schritte: list[tuple[str, str, str, dict[str, Any] | None, int]] = []
+    if kontakt:
+        schritte.append(("Kontakt ändern", "PATCH", f"contact-details/{kontakt_id}", kontakt, 200))
+    if mitglied:
+        schritte.append(("Vereinsbeitritt ändern", "PATCH", f"member/{mitglied_id}", mitglied, 200))
+    for id_ in entfernen:
+        schritte.append((f"Gruppenzuordnung {id_} löschen", "DELETE",
+                         f"member-group-assignment/{id_}", None, 204))
+    for id_ in hinzufuegen:
+        schritte.append((f"Gruppe {id_} hinzufügen", "POST", "member-group-assignment",
+                         {"user_object": mitglied_id, "member_group": id_}, 201))
+    if not schritte:
+        raise ValueError("Es wurden keine easyVerein-Änderungen ausgewählt.")
+    abgeschlossen: list[str] = []
+    with requests.Session() as session:
+        session.headers.update({"Authorization": f"Bearer {schluessel}"})
+        for titel, methode, endpunkt, daten, erwartet in schritte:
+            status = None
+            try:
+                if fortschritt:
+                    fortschritt(f"easyVerein: {titel} …")
+                antwort = session.request(
+                    methode, f"{_BASE_URL}/{endpunkt}", json=daten,
+                    timeout=20, allow_redirects=False,
+                )
+                status = antwort.status_code
+                if status != erwartet:
+                    raise ValueError("Unerwarteter HTTP-Status.")
+                if methode != "DELETE":
+                    ergebnis = antwort.json()
+                    if not isinstance(ergebnis, dict) or type(ergebnis.get("id")) is not int:
+                        raise ValueError("Die Bestätigung enthält keine ID.")
+                    if methode == "PATCH" and ergebnis["id"] != int(endpunkt.rsplit("/", 1)[1]):
+                        raise ValueError("Die Bestätigung verweist auf einen anderen Datensatz.")
+                    if ergebnis["id"] <= 0:
+                        raise ValueError("Die Bestätigung enthält eine ungültige ID.")
+            except (requests.RequestException, ValueError, TypeError) as fehler:
+                raise AenderungsFehler(
+                    titel, tuple(abgeschlossen),
+                    status if type(status) is int and 100 <= status <= 599 else None,
+                ) from fehler
+            abgeschlossen.append(titel)
+    return tuple(abgeschlossen)
 
 
 def mitgliedsnummern_laden(
@@ -534,7 +723,7 @@ def mitgliedsnummern_laden(
             daten, daten_empfehlung = _seiten(session, "member", {
                 "query": "{id,join_date,resignation_date,is_application,"
                          "member_groups{member_group,start,end},"
-                         "contact_details{first_name,family_name,date_of_birth,street,zip,city}}",
+                         "contact_details{first_name,family_name,date_of_birth,street,zip,city,id}}",
                 "id__in": ",".join(str(id_) for id_ in batch),
             })
             daten_empfehlungen.append(daten_empfehlung)

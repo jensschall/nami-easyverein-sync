@@ -3,9 +3,9 @@ from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
 
-from easyverein_service import EasyVereinMitglied
-from einstellungen import STUFEN, Gruppe
-from nami_service import Mitglied
+from .easyverein_service import EasyVereinMitglied
+from .einstellungen import STUFEN, Gruppe
+from .nami_service import Mitglied
 
 
 class VergleichStatus(StrEnum):
@@ -79,7 +79,7 @@ def daten_vergleichen(
     nami: Mitglied, easy: EasyVereinMitglied, zuordnungen: dict[str, Gruppe],
     nicht_lesbare_gruppen: frozenset[int] = frozenset(),
 ) -> Datenvergleich:
-    """Vergleicht nur die vereinbarten Felder und konfigurierten Altersstufen."""
+    """Vergleicht Mitgliedsdaten und relevante Altersstufen beziehungsweise Leitung."""
     namen = (
         ("vorname", "Vorname"), ("nachname", "Nachname"), ("geburtsdatum", "Geburtsdatum"),
         ("strasse", "Straße und Hausnummer"), ("plz", "Postleitzahl"), ("ort", "Ort"),
@@ -94,6 +94,9 @@ def daten_vergleichen(
     ]
     varianten = {stufe.casefold(): stufe for stufe in STUFEN}
     varianten["wölflinge"] = "Wölfling"
+    leiter = nami.leiter or any(
+        wert.strip().casefold() == "leiter" for wert in (nami.stufe, *nami.aktive_stufen)
+    )
     stufen = set()
     unbekannte_stufen = []
     for wert in (nami.stufe, *nami.aktive_stufen):
@@ -104,14 +107,16 @@ def daten_vergleichen(
             stufen.add(varianten[wert.casefold()])
         else:
             unbekannte_stufen.append(wert)
-    if unbekannte_stufen:
+    if leiter:
+        stufen.add("Leiter")
+    elif unbekannte_stufen:
         felder.append(Feldvergleich(
             "Unbekannte NaMi-Stufe", ", ".join(dict.fromkeys(unbekannte_stufen)),
             "Nicht verfügbar", "Nicht prüfbar",
             "Die NaMi-Stufe ist keiner bekannten Altersstufe zugeordnet.",
         ))
     gruppen_anzahl = Counter(gruppe.id for gruppe in zuordnungen.values())
-    for stufe in STUFEN:
+    for stufe in (("Leiter",) if leiter else STUFEN):
         gruppe = zuordnungen.get(stufe)
         nami_bekannt = (
             stufe in stufen

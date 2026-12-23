@@ -14,5 +14,5 @@ dependencies = [
     "keyring>=25,<26",
 ]
 
-[tool.setuptools]
-py-modules = ["app", "nami_service", "easyverein_service", "einstellungen", "vergleich"]
+[tool.setuptools.packages.find]
+include = ["nami_easyverein_sync*"]

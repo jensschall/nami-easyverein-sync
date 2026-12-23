@@ -21,58 +21,81 @@ uv run python app.py
 ```
 
 Alternativ startet `start-nami-easyverein-sync.bat` die Anwendung aus der
-eingerichteten `.venv`.
+eingerichteten `.venv`. Der Paketstart ist mit
+`uv run python -m nami_easyverein_sync` möglich.
 
 ## Projektstruktur
 
 | Datei | Verantwortung |
 | --- | --- |
-| `app.py` | Tkinter-Oberfläche, Filter, Tabellen, Details und Bedienungsrückmeldungen |
-| `nami_service.py` | NaMi-Zugangsdaten, Abruf und Normalisierung der Mitglieds- und Tätigkeitsdaten |
-| `easyverein_service.py` | easyVerein-API, Validierung der Antworten und Abgleichstatus |
-| `einstellungen.py` | Projektlokale Einstellungen und Stufenzuordnungen ohne Zugangsdaten |
-| `vergleich.py` | Lesender Vergleich der Mitgliedsdaten und Stufenzuordnungen |
-| `test_app.py` | Tests der Oberfläche und ihrer Abläufe |
-| `test_nami_service.py` | Tests des NaMi-Dienstes |
-| `test_easyverein_service.py` | Tests des easyVerein-Dienstes |
-| `test_einstellungen.py` | Tests der lokalen Einstellungsdatei |
-| `test_vergleich.py` | Tests des fachlichen Datenvergleichs |
+| `app.py` | Kompatibilitätsstarter für den bisherigen Aufruf |
+| `nami_easyverein_sync/__main__.py` | Einstiegspunkt für den Paketstart |
+| `nami_easyverein_sync/oberflaeche/fenster.py` | Hauptfenster, Filter, Tabellen und Bedienungsrückmeldungen |
+| `nami_easyverein_sync/oberflaeche/dialoge.py` | Dialoge für Anlage, Änderungen und Einstellungen |
+| `nami_easyverein_sync/oberflaeche/hilfen.py` | Gemeinsame Hilfen für Fenster und Dialoge |
+| `nami_easyverein_sync/nami_service.py` | NaMi-Zugangsdaten, Abruf und Aktualisierung von Mitgliedsdaten |
+| `nami_easyverein_sync/easyverein_service.py` | easyVerein-API, Validierung der Antworten und Abgleichstatus |
+| `nami_easyverein_sync/aenderungen.py` | Prüfung, Koordination und Nachkontrolle ausgewählter Änderungen |
+| `nami_easyverein_sync/einstellungen.py` | Projektlokale Einstellungen und Stufenzuordnungen ohne Zugangsdaten |
+| `nami_easyverein_sync/vergleich.py` | Lesender Vergleich der Mitgliedsdaten und Stufenzuordnungen |
+| `tests/` | Tests für Oberfläche, Dienste, Einstellungen, Vergleich und Startwege |
 | `pyproject.toml` | Projektmetadaten und direkte Abhängigkeiten |
 | `uv.lock` | Reproduzierbare Abhängigkeitsversionen |
 | `.github/workflows/tests.yml` | Automatischer Testlauf bei Pushes und Pull Requests |
 
 ## Architektur und wichtige Entscheidungen
 
-- `app.py` koordiniert die Oberfläche und ruft die beiden getrennten
+- `oberflaeche/fenster.py` koordiniert die Oberfläche und ruft die beiden getrennten
   Dienstmodule auf. Netzwerkabrufe laufen in Hintergrund-Threads; Ergebnisse
   werden über Queues an den Tkinter-Hauptthread zurückgegeben. Tkinter-Widgets
   dürfen nicht direkt aus Hintergrund-Threads verändert werden. Der Anlagedialog
   bleibt bei Vorprüfungsfehlern geöffnet; nach einem unklaren Schreibversuch
   lässt er keine erneute Übertragung zu.
-- `nami_service.py` nutzt PyNaMi. Der Abruf verarbeitet Seiten und lädt
-  zusätzliche Angaben wie Beitragsart und aktive Tätigkeiten. Eine
+- `nami_service.py` nutzt PyNaMi. Der Abruf verarbeitet alle Suchseiten und lädt
+  zusätzliche Angaben wie Beitragsart und aktive Tätigkeiten nur für aktive
+  Mitglieder. Doppelte Nummern werden auch anhand inaktiver Suchtreffer erkannt,
+  ohne deren Detaildaten zu laden. Eine
   Fortschrittsmeldung enthält nur die Anzahl vollständig verarbeiteter
   Mitglieder und die Gesamtzahl. Der Dienst kann über einen optionalen Callback
   aggregierte Anfrageanzahlen und -zeiten bereitstellen; die Oberfläche zeigt
-  diese Messung nicht an. Aufgetretene Fehler bleiben Fehler.
+  diese Messung nicht an. Aufgetretene Fehler bleiben Fehler. Für Änderungen
+  wird der vollständige Datensatz unmittelbar vor dem `PUT` erneut geladen;
+  nur ausgewählte Attribute werden im PyNaMi-Modell geändert. Lokale
+  Schemaerweiterungen erlauben das Lesen leerer Datumsfelder.
+  Für den Änderungsdialog werden weiterhin alle Suchseiten auf Dubletten
+  geprüft, Detail- und Tätigkeitsdaten aber nur für die gewählte Nummer geladen.
 - `easyverein_service.py` fragt die easyVerein-API ab. Antworten und
   Folgeseiten-Links werden geprüft; unerwartete Daten führen zu einem
   `EasyVereinFehler`. Persönliche Vergleichsdaten werden nur für eindeutig
-  zugeordnete aktive NaMi-Mitglieder angefordert.
+  zugeordnete aktive NaMi-Mitglieder angefordert. `mitgliedsgruppen_laden`
+  liest aktuelle Gruppen eines einzelnen Mitglieds einschließlich ihrer
+  Zuordnungs-IDs. Kontaktänderungen setzen eine eindeutige Zuordnung zu den
+  für den API-Schlüssel sichtbaren Mitgliedern voraus.
 - `vergleich.py` unterscheidet bekannte leere Werte von nicht verfügbaren
   Angaben und berechnet Feld- und Gesamtstatus unabhängig von der Oberfläche.
-- Der Vergleich ist lesend. Die gesonderte Einzelanlage schreibt erst nach
-  Bestätigung in easyVerein; NaMi bleibt unverändert. Die Anlage prüft
-  Dubletten unmittelbar vor dem Schreiben und behandelt die API-Schritte
-  nicht als atomare Transaktion. Bei Teilfehlern sind keine automatischen
-  Wiederholungen oder Löschungen zulässig.
+  Bei NaMi-Leitern wird ausschließlich die konfigurierte Leitergruppe statt
+  der Altersstufen verglichen. Die Leiterzuordnung ist optional; ältere
+  Einstellungsdateien bleiben lesbar.
+- Der Vergleich ist lesend. Die gesonderten Dialoge schreiben erst nach
+  ausdrücklicher Bestätigung. `aenderungen.py` prüft die Momentaufnahme erneut,
+  führt ausgewählte Schritte aus und liest nach erfolgreichen Schreibschritten
+  beide Systeme zur Nachkontrolle. Bei einem Schreibfehler wird der Ablauf
+  abgebrochen; nach dem Schließen des Dialogs wird ein erneutes Laden versucht.
+  Die Einzelanlage prüft Dubletten vor dem Schreiben. Beide Abläufe behandeln
+  API-Schritte nicht als atomare Transaktion. Bei Teilfehlern sind keine
+  automatischen Wiederholungen oder Rücknahmen zulässig.
 - Zugangsdaten liegen im Windows-Anmeldeinformationsspeicher. Eine `.env`-Datei
   oder weitere Umgebungsvariablen sind für den Betrieb nicht erforderlich.
 - Feldname und optionale Gruppenzuordnungen stehen ohne Zugangsdaten in der
-  Git-ignorierten `einstellungen.json` im Projektverzeichnis. Pro Stufe werden
-  Gruppen-ID und -Name gespeichert; die Zuordnungen dienen dem lesenden
-  Stufenvergleich und als Anlagevorschlag. Fehlt die Datei, gelten Standardwerte; beschädigte oder
-  ungültige Einstellungen werden als Fehler gemeldet.
+  Git-ignorierten `einstellungen.json`. Bei `uv sync` liegt sie im
+  Projektverzeichnis, bei der in der README beschriebenen nicht-editierbaren
+  Installation mit `pip install .` unter `.venv\Lib\site-packages`. Beim Wechsel
+  des Installationswegs müssen bestehende Einstellungen gegebenenfalls an den
+  anderen Speicherort kopiert werden. Pro Altersstufe beziehungsweise für
+  Leiter werden Gruppen-ID und -Name gespeichert; die Zuordnungen dienen dem
+  lesenden Gruppenvergleich, Altersstufen zusätzlich als Anlagevorschlag. Fehlt
+  die Datei, gelten Standardwerte; beschädigte oder ungültige Einstellungen
+  werden als Fehler gemeldet.
 
 ## Abhängigkeiten und Konfiguration
 
@@ -91,7 +114,7 @@ bereits durch `.gitignore` ausgeschlossen, sind aber keine Projektkonfiguration.
 Die Tests verwenden `unittest` und lassen sich mit diesem Befehl ausführen:
 
 ```powershell
-uv run python -m unittest discover -v
+uv run python -m unittest discover -s tests -v
 ```
 
 GitHub Actions führt denselben Testlauf unter Windows mit Python 3.11 bei

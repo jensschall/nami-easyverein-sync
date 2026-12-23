@@ -2,6 +2,7 @@ import queue
 import threading
 import tkinter as tk
 import unittest
+from dataclasses import replace
 from datetime import date
 from tkinter import font as tkfont
 from types import SimpleNamespace
@@ -10,17 +11,20 @@ from unittest.mock import MagicMock, patch
 from marshmallow import ValidationError
 from requests import HTTPError
 
-from app import (
-    Anwendung, MitgliedAnlegenDialog, UngespeicherteEinstellungenDialog,
-    fenstergroesse_an_bildschirm_anpassen, validierungsdetails,
+from nami_easyverein_sync.aenderungen import Auswahl, Feldaenderung, Momentaufnahme, Schreibfehler
+from nami_easyverein_sync.oberflaeche.dialoge import (
+    AbweichungenBearbeitenDialog, AenderungsVorschauDialog, MitgliedAnlegenDialog,
+    UngespeicherteEinstellungenDialog,
 )
-from easyverein_service import (
-    Abgleichsergebnis, AnlageFehler, EasyVereinMitglied, EasyVereinStatus,
+from nami_easyverein_sync.oberflaeche.fenster import Anwendung, validierungsdetails
+from nami_easyverein_sync.oberflaeche.hilfen import fenstergroesse_an_bildschirm_anpassen
+from nami_easyverein_sync.easyverein_service import (
+    Abgleichsergebnis, AktuelleGruppenzuordnung, AnlageFehler, EasyVereinMitglied, EasyVereinStatus,
     FeldzuordnungOhneMitglied,
 )
-from einstellungen import Einstellungen, Gruppe
-from nami_service import Mitglied, NaMiFortschritt
-from vergleich import Datenvergleich, Feldvergleich, VergleichStatus
+from nami_easyverein_sync.einstellungen import Einstellungen, Gruppe
+from nami_easyverein_sync.nami_service import Mitglied, NaMiFortschritt
+from nami_easyverein_sync.vergleich import Datenvergleich, Feldvergleich, VergleichStatus
 
 
 class FehlermeldungTests(unittest.TestCase):
@@ -38,7 +42,7 @@ class FehlermeldungTests(unittest.TestCase):
             "kontoverbindung": {"iban": ["Vertraulicher Wert"]},
         })
         anwendung = SimpleNamespace(ergebnisse=queue.Queue(), nami_ereignisse=queue.Queue())
-        with patch("app.mitglieder_laden", side_effect=fehler):
+        with patch("nami_easyverein_sync.oberflaeche.fenster.mitglieder_laden", side_effect=fehler):
             Anwendung.laden_im_hintergrund(anwendung, "nummer", "passwort")
         mitglieder, meldung = anwendung.ergebnisse.get_nowait()
         self.assertIsNone(mitglieder)
@@ -53,13 +57,13 @@ class FehlermeldungTests(unittest.TestCase):
 
 class AnmeldungTests(unittest.TestCase):
     def setUp(self):
-        patcher = patch("app.einstellungen_laden", return_value=Einstellungen())
+        patcher = patch("nami_easyverein_sync.oberflaeche.fenster.einstellungen_laden", return_value=Einstellungen())
         patcher.start()
         self.addCleanup(patcher.stop)
-        patcher = patch("app.schluessel_laden", return_value=None)
+        patcher = patch("nami_easyverein_sync.oberflaeche.fenster.schluessel_laden", return_value=None)
         patcher.start()
         self.addCleanup(patcher.stop)
-        patcher = patch("app.zugangsdaten_laden", return_value=None)
+        patcher = patch("nami_easyverein_sync.oberflaeche.fenster.zugangsdaten_laden", return_value=None)
         patcher.start()
         self.addCleanup(patcher.stop)
         try:
@@ -74,13 +78,36 @@ class AnmeldungTests(unittest.TestCase):
             self.anwendung.after_cancel(timer)
         self.anwendung.destroy()
 
+    def test_mitgliedsaktionen_liegen_direkt_ueber_der_mitgliedertabelle(self):
+        anwendung = self.anwendung
+        for breite, hoehe in ((1040, 680), (1320, 780)):
+            with self.subTest(groesse=(breite, hoehe)):
+                anwendung.geometry(f"{breite}x{hoehe}")
+                anwendung.update()
+                for button in (anwendung.anlage_button, anwendung.bearbeiten_button):
+                    self.assertTrue(button.winfo_ismapped())
+                    abstand = anwendung.tabelle.winfo_rooty() - (
+                        button.winfo_rooty() + button.winfo_height()
+                    )
+                    self.assertGreaterEqual(abstand, 0)
+                    self.assertLessEqual(abstand, 12)
+                    self.assertGreaterEqual(button.winfo_rootx(), anwendung.tabelle.winfo_rootx())
+                    self.assertLessEqual(
+                        button.winfo_rootx() + button.winfo_width(),
+                        anwendung.tabelle.winfo_rootx() + anwendung.tabelle.winfo_width(),
+                    )
+        anwendung.notebook.select(1)
+        anwendung.update()
+        self.assertFalse(anwendung.anlage_button.winfo_ismapped())
+        self.assertFalse(anwendung.bearbeiten_button.winfo_ismapped())
+
     def test_ohne_zugangsdaten_hat_einstellungen_button_den_fokus(self):
         self.anwendung.update()
         self.assertEqual(self.anwendung.focus_lastfor(), self.anwendung.einstellungen_button)
         self.assertIn("in den Einstellungen speichern", self.anwendung.meldung.get())
 
     def test_mit_zugangsdaten_hat_laden_button_den_fokus(self):
-        with patch("app.zugangsdaten_laden", return_value=("123", "testpasswort")):
+        with patch("nami_easyverein_sync.oberflaeche.fenster.zugangsdaten_laden", return_value=("123", "testpasswort")):
             zweite_anwendung = Anwendung()
         try:
             zweite_anwendung.update()
@@ -155,6 +182,20 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.update_idletasks()
         self.assertLessEqual(auswahl.winfo_rooty() + auswahl.winfo_height(),
                              canvas.winfo_rooty() + canvas.winfo_height())
+
+    def test_leitergruppe_ist_in_einstellungen_auswaehlbar(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen = Einstellungen(gruppen={"Leiter": Gruppe(43, "Leitung")})
+        anwendung.einstellungen_oeffnen()
+        anwendung.einstellungen_fenster.geometry("480x360")
+        anwendung.update()
+        auswahl = anwendung.gruppen_auswahl["Leiter"]
+        anwendung._einstellungen_fokus_sichtbar(SimpleNamespace(widget=auswahl))
+        anwendung.update_idletasks()
+        self.assertEqual(anwendung._ausgewaehlte_gruppen(), {"Leiter": Gruppe(43, "Leitung")})
+        self.assertLessEqual(auswahl.winfo_rooty() + auswahl.winfo_height(),
+                             anwendung.einstellungen_canvas.winfo_rooty()
+                             + anwendung.einstellungen_canvas.winfo_height())
 
     def test_aktionsbereich_zeigt_keine_nami_messung(self):
         labels = []
@@ -271,7 +312,7 @@ class AnmeldungTests(unittest.TestCase):
         tabelle.focus_force()
         anwendung.update()
         x, y, breite, hoehe = tabelle.bbox(zweite, "#2")
-        with patch("app.tk.Menu") as menue_klasse, \
+        with patch("nami_easyverein_sync.oberflaeche.fenster.tk.Menu") as menue_klasse, \
              patch.object(anwendung, "clipboard_clear"), \
              patch.object(anwendung, "clipboard_append") as kopieren:
             tabelle.event_generate("<Button-3>", x=x + breite // 2, y=y + hoehe // 2)
@@ -294,8 +335,8 @@ class AnmeldungTests(unittest.TestCase):
 
     def test_gespeicherte_zugangsdaten_starten_nur_einen_abruf(self):
         anwendung = self.anwendung
-        with patch("app.zugangsdaten_laden", return_value=("123", "testpasswort")), \
-             patch("app.threading.Thread") as thread:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.zugangsdaten_laden", return_value=("123", "testpasswort")), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.threading.Thread") as thread:
             anwendung.laden.invoke()
             thread.assert_called_once()
             self.assertEqual(thread.call_args.kwargs["args"], ("123", "testpasswort"))
@@ -330,7 +371,7 @@ class AnmeldungTests(unittest.TestCase):
             return [mitglied]
 
         anwendung._ladevorgang_starten("NaMi lädt Mitglieder …")
-        with patch("app.mitglieder_laden", side_effect=laden):
+        with patch("nami_easyverein_sync.oberflaeche.fenster.mitglieder_laden", side_effect=laden):
             anwendung.laden_im_hintergrund("nummer", "passwort")
         anwendung.ergebnis_pruefen()
         self.assertEqual(anwendung.mitglieder, [mitglied])
@@ -355,7 +396,7 @@ class AnmeldungTests(unittest.TestCase):
         anwendung._ladevorgang_starten("NaMi lädt Mitglieder …")
         anwendung.nami_ereignisse.put(NaMiFortschritt(1, 5))
         anwendung.ergebnisse.put((None, "Testfehler"))
-        with patch("app.messagebox.showerror"):
+        with patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showerror"):
             anwendung.ergebnis_pruefen()
         self.assertEqual(str(anwendung.progressbar["mode"]), "indeterminate")
         self.assertFalse(anwendung.nami_geladen)
@@ -368,9 +409,9 @@ class AnmeldungTests(unittest.TestCase):
             "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
         }
         anwendung.abgleich_button.configure(state="normal")
-        with patch("app.simpledialog.askstring", side_effect=["123", " testpasswort "]) as eingabe, \
-             patch("app.zugangsdaten_speichern") as speichern, \
-             patch("app.messagebox.showinfo"):
+        with patch("nami_easyverein_sync.oberflaeche.fenster.simpledialog.askstring", side_effect=["123", " testpasswort "]) as eingabe, \
+             patch("nami_easyverein_sync.oberflaeche.fenster.zugangsdaten_speichern") as speichern, \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showinfo"):
             anwendung.zugangsdaten_eingeben()
         speichern.assert_called_once_with("123", " testpasswort ")
         self.assertEqual(eingabe.call_args.kwargs["show"], "*")
@@ -384,13 +425,13 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.easy_status = {
             "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
         }
-        with patch("app.simpledialog.askstring", side_effect=["123", None]), \
-             patch("app.zugangsdaten_speichern") as speichern:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.simpledialog.askstring", side_effect=["123", None]), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.zugangsdaten_speichern") as speichern:
             anwendung.zugangsdaten_eingeben()
             speichern.assert_not_called()
-        with patch("app.simpledialog.askstring", side_effect=["123", "testpasswort"]), \
-             patch("app.zugangsdaten_speichern", side_effect=RuntimeError("testpasswort")), \
-             patch("app.messagebox.showerror") as fehler:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.simpledialog.askstring", side_effect=["123", "testpasswort"]), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.zugangsdaten_speichern", side_effect=RuntimeError("testpasswort")), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showerror") as fehler:
             anwendung.zugangsdaten_eingeben()
             self.assertNotIn("testpasswort", fehler.call_args.args[1])
         self.assertEqual(
@@ -400,14 +441,14 @@ class AnmeldungTests(unittest.TestCase):
 
     def test_fehlende_oder_nicht_lesbare_zugangsdaten_starten_keinen_abruf(self):
         anwendung = self.anwendung
-        with patch("app.threading.Thread") as thread, \
-             patch("app.messagebox.showwarning") as warnung:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.threading.Thread") as thread, \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showwarning") as warnung:
             anwendung.starten()
             warnung.assert_called_once()
             thread.assert_not_called()
-        with patch("app.zugangsdaten_laden", side_effect=RuntimeError("geheim")), \
-             patch("app.threading.Thread") as thread, \
-             patch("app.messagebox.showerror") as fehler:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.zugangsdaten_laden", side_effect=RuntimeError("geheim")), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.threading.Thread") as thread, \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showerror") as fehler:
             anwendung.starten()
             thread.assert_not_called()
             self.assertNotIn("geheim", fehler.call_args.args[1])
@@ -449,6 +490,452 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.anlage_gesperrt.add("1")
         self.assertFalse(anwendung._anlage_moeglich(m))
 
+    def test_inaktive_dublette_aus_suche_verhindert_anlage(self):
+        anwendung = self.anwendung
+        mitglied = Mitglied("1", "Anna", "Muster", None, "", "Rover", "Aktiv",
+                            nummer_mehrfach=True)
+        anwendung.mitglieder = [mitglied]
+        anwendung.easy_abgeglichen = True
+        self.assertIn("mehrfach", anwendung._anlage_hinderungsgrund(mitglied))
+
+    def test_abweichungsdialog_bestaetigt_leeren_und_explizite_gruppenauswahl(self):
+        anwendung = self.anwendung
+        nami = Mitglied("1", "Anna", "Muster", None, "", "Wölflinge", "Aktiv",
+                        strasse="", id=1)
+        easy = EasyVereinMitglied(
+            vorname="Anna", nachname="Muster", strasse="Weg 1",
+            gruppen_ids=frozenset({10}), id=2, kontakt_id=3,
+        )
+        snapshot = Momentaufnahme(nami, easy, (
+            AktuelleGruppenzuordnung(20, Gruppe(10, "Andere"), None, None),
+        ))
+        einstellungen = Einstellungen(gruppen={"Wölfling": Gruppe(1, "Wölflinge")})
+        beobachtet = []
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children()
+                          if isinstance(w, AbweichungenBearbeitenDialog))
+            if dialog.momentaufnahme is None:
+                anwendung.after(50, bedienen)
+                return
+            quelle, wert, nami_ziel, easy_ziel, eingabe = dialog.felder["strasse"]
+            beobachtet.append((nami_ziel.get(), easy_ziel.get(),
+                               dialog.entfernen[20].get(), dialog.hinzufuegen[1].get()))
+            quelle.set("NaMi")
+            dialog._quelle_geaendert("strasse")
+            easy_ziel.set(True)
+            dialog.entfernen[20].set(True)
+            dialog.hinzufuegen[1].set(True)
+            dialog.geometry("680x480")
+            dialog.update_idletasks()
+            beobachtet.append(
+                dialog.speichern_button.winfo_rooty() + dialog.speichern_button.winfo_height()
+                <= dialog.winfo_rooty() + dialog.winfo_height()
+            )
+            dialog.speichern()
+
+        anwendung.after(50, bedienen)
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.momentaufnahme_laden", return_value=snapshot), \
+             patch("nami_easyverein_sync.oberflaeche.dialoge.aenderungen_ausfuehren") as schreiben, \
+             patch("nami_easyverein_sync.oberflaeche.dialoge.AenderungsVorschauDialog", return_value=SimpleNamespace(result=True)) as vorschau, \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.askyesno", return_value=True) as bestaetigen:
+            dialog = AbweichungenBearbeitenDialog(
+                anwendung, "1", ("1", "pass"), "token", einstellungen,
+            )
+        self.assertEqual(dialog.result, (True, True))
+        self.assertEqual(beobachtet, [(False, False, False, False), True])
+        bestaetigen.assert_called_once()
+        self.assertIn("Gruppe löschen: Andere", vorschau.call_args.args[1])
+        self.assertIn("Gruppe hinzufügen: Wölflinge", vorschau.call_args.args[1])
+        self.assertEqual(schreiben.call_args.args[-1], Auswahl(
+            (Feldaenderung("strasse", "", False, True),), (20,), (1,),
+        ))
+
+    def test_abweichungsdialog_abbruch_der_vorschau_schreibt_nichts(self):
+        anwendung = self.anwendung
+        nami = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv", id=1)
+        easy = EasyVereinMitglied(vorname="Anne", nachname="Muster",
+                                  gruppen_ids=frozenset(), id=2, kontakt_id=3)
+        snapshot = Momentaufnahme(nami, easy, ())
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children()
+                          if isinstance(w, AbweichungenBearbeitenDialog))
+            if dialog.momentaufnahme is None:
+                anwendung.after(50, bedienen)
+                return
+            quelle, _wert, _nami_ziel, easy_ziel, _eingabe = dialog.felder["vorname"]
+            quelle.set("NaMi")
+            dialog._quelle_geaendert("vorname")
+            easy_ziel.set(True)
+            dialog.speichern()
+            dialog.cancel()
+
+        anwendung.after(50, bedienen)
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.momentaufnahme_laden", return_value=snapshot), \
+             patch("nami_easyverein_sync.oberflaeche.dialoge.aenderungen_ausfuehren") as schreiben, \
+             patch("nami_easyverein_sync.oberflaeche.dialoge.AenderungsVorschauDialog", return_value=SimpleNamespace(result=None)):
+            dialog = AbweichungenBearbeitenDialog(
+                anwendung, "1", ("1", "pass"), "token", Einstellungen(),
+            )
+        self.assertIsNone(dialog.result)
+        schreiben.assert_not_called()
+
+    def test_gruppensuche_erhaelt_auswahl_und_vorschau_zeigt_ausgeblendete_gruppe(self):
+        anwendung = self.anwendung
+        nami = Mitglied("1", "Anna", "Muster", None, "", "Wölflinge", "Aktiv", id=1)
+        gruppen = tuple(
+            AktuelleGruppenzuordnung(100 + i, Gruppe(200 + i, f"Gruppe {i:02}"), None, None)
+            for i in range(30)
+        )
+        easy = EasyVereinMitglied(
+            vorname="Anna", nachname="Muster", gruppen_ids=frozenset(g.gruppe.id for g in gruppen),
+            id=2, kontakt_id=3,
+        )
+        snapshot = Momentaufnahme(nami, easy, gruppen)
+        beobachtet = []
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children()
+                          if isinstance(w, AbweichungenBearbeitenDialog))
+            if dialog.momentaufnahme is None:
+                anwendung.after(50, bedienen)
+                return
+            dialog.tabs.select(1)
+            dialog.geometry("680x480")
+            dialog.update()
+            scrollbar = dialog.gruppen_canvas.yview()[1] < 1
+            hinweis = next(w for w in dialog.gruppen_inhalt.winfo_children()
+                           if isinstance(w, tk.ttk.Label) and str(w.cget("text")).startswith(
+                               "Aktuelle NaMi-Stufen:"))
+            vorher = dialog.gruppen_canvas.yview()[0]
+            hinweis.event_generate("<MouseWheel>", delta=-120)
+            dialog.update_idletasks()
+            mausrad = dialog.gruppen_canvas.yview()[0] > vorher
+            dialog.entfernen[100].set(True)
+            dialog.gruppen_suche.set("GRUPPE 29")
+            dialog.update_idletasks()
+            beobachtet.append((
+                scrollbar, mausrad, dialog.entfernen[100].get(), dialog.gruppen_zeilen[0][1].winfo_ismapped(),
+                dialog.gruppen_zeilen[29][1].winfo_ismapped(), dialog.gruppen_treffer.get(),
+                dialog.auswahl_text.get(),
+            ))
+            dialog.speichern()
+            dialog.gruppen_suche.set("")
+            dialog.update_idletasks()
+            beobachtet.append(dialog.gruppen_zeilen[0][1].winfo_ismapped())
+            dialog.cancel()
+
+        anwendung.after(50, bedienen)
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.momentaufnahme_laden", return_value=snapshot), \
+             patch("nami_easyverein_sync.oberflaeche.dialoge.aenderungen_ausfuehren") as schreiben, \
+             patch("nami_easyverein_sync.oberflaeche.dialoge.AenderungsVorschauDialog", return_value=SimpleNamespace(result=None)) as vorschau:
+            AbweichungenBearbeitenDialog(anwendung, "1", ("1", "pass"), "token", Einstellungen())
+        self.assertEqual(beobachtet[0][:5], (True, True, True, 0, 1))
+        self.assertIn("1 von 30", beobachtet[0][5])
+        self.assertIn("Zuordnungen entfernen 1", beobachtet[0][6])
+        self.assertTrue(beobachtet[1])
+        self.assertIn("Gruppe löschen: Gruppe 00 (Zuordnung 100)", vorschau.call_args.args[1])
+        schreiben.assert_not_called()
+
+    def test_stufentabelle_zeigt_abweichungen_und_moegliche_aktionen(self):
+        anwendung = self.anwendung
+        nami = Mitglied("1", "Anna", "Muster", None, "", "Wölflinge", "Aktiv",
+                        aktive_stufen=("Jungpfadfinder",), id=1)
+        gruppen = (
+            AktuelleGruppenzuordnung(20, Gruppe(2, "Jung"), None, None),
+            AktuelleGruppenzuordnung(30, Gruppe(3, "Pfad"), None, None),
+            AktuelleGruppenzuordnung(40, Gruppe(4, "Leiter"), None, None),
+        )
+        easy = EasyVereinMitglied(vorname="Anna", nachname="Muster",
+                                  gruppen_ids=frozenset({2, 3, 4}), id=2, kontakt_id=3)
+        snapshot = Momentaufnahme(nami, easy, gruppen)
+        einstellungen = Einstellungen(gruppen={
+            "Wölfling": Gruppe(1, "Wölfe"), "Jungpfadfinder": Gruppe(2, "Jung"),
+            "Pfadfinder": Gruppe(3, "Pfad"),
+        })
+        beobachtet = []
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children()
+                          if isinstance(w, AbweichungenBearbeitenDialog))
+            if dialog.momentaufnahme is None:
+                anwendung.after(50, bedienen)
+                return
+            try:
+                dialog.tabs.select(1)
+                dialog.geometry("680x480")
+                dialog.update_idletasks()
+                tabelle = dialog.stufen_tabelle
+                zeilen = [
+                    tuple(str(tabelle.grid_slaves(row=zeile, column=spalte)[0].cget("text"))
+                          for spalte in range(5))
+                    for zeile in range(1, 5)
+                ]
+                zusatz = [str(widget.cget("text")) for widget in dialog.gruppen_inhalt.winfo_children()
+                          if isinstance(widget, tk.ttk.Label)]
+                auswahl_vorher = (dialog.hinzufuegen[1].get(), dialog.entfernen[30].get())
+                tabelle.grid_slaves(row=1, column=4)[0].invoke()
+                dialog.entfernen[30].set(True)
+                beobachtet.append((
+                    zeilen, zusatz, auswahl_vorher, dialog._auswahl_erstellen(),
+                    (tabelle.winfo_width(), tabelle.winfo_reqwidth(),
+                     dialog.gruppen_inhalt.winfo_width(), dialog.gruppen_inhalt.winfo_reqwidth(),
+                     dialog.gruppen_canvas.winfo_width()),
+                ))
+            finally:
+                dialog.cancel()
+
+        anwendung.after(50, bedienen)
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.momentaufnahme_laden", return_value=snapshot):
+            AbweichungenBearbeitenDialog(anwendung, "1", ("1", "pass"), "token", einstellungen)
+        zeilen, zusatz, vorher, auswahl, breiten = beobachtet[0]
+        self.assertEqual(zeilen[0], ("Wölfling", "Ja", "Wölfe\nnicht zugeordnet", "Abweichung", "Hinzufügen"))
+        self.assertEqual(zeilen[1][1:], ("Ja", "Jung\nzugeordnet", "Gleich", "Entfernen: siehe unten"))
+        self.assertEqual(zeilen[2][1:], ("Nein", "Pfad\nzugeordnet", "Abweichung", "Entfernen: siehe unten"))
+        self.assertEqual(zeilen[3][2:], ("Nicht zugeordnet\nnicht prüfbar", "Nicht prüfbar", "Hinzufügen gesperrt"))
+        self.assertFalse(any("Bei Leitung wird nur die Leitergruppe" in text for text in zusatz))
+        self.assertEqual(vorher, (False, False))
+        self.assertEqual(auswahl, Auswahl(entfernen=(30,), hinzufuegen=(1,)))
+        self.assertLessEqual(breiten[0] + 32, breiten[4], breiten)
+
+    def test_leiterdialog_bietet_nur_leitergruppe_zum_hinzufuegen_an(self):
+        anwendung = self.anwendung
+        nami = Mitglied("1", "Anna", "Muster", None, "", "Wölflinge", "Aktiv",
+                        leiter=True, aktive_stufen=("Rover",), id=1)
+        gruppen = (AktuelleGruppenzuordnung(20, Gruppe(10, "Andere"), None, None),)
+        easy = EasyVereinMitglied(vorname="Anna", nachname="Muster",
+                                  gruppen_ids=frozenset({10}), id=2, kontakt_id=3)
+        snapshot = Momentaufnahme(nami, easy, gruppen)
+        einstellungen = Einstellungen(gruppen={
+            "Wölfling": Gruppe(1, "Wölfe"), "Rover": Gruppe(2, "Rover"),
+            "Leiter": Gruppe(5, "Leitung"),
+        })
+        beobachtet = []
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children()
+                          if isinstance(w, AbweichungenBearbeitenDialog))
+            if dialog.momentaufnahme is None:
+                anwendung.after(50, bedienen)
+                return
+            try:
+                dialog.tabs.select(1)
+                dialog.update_idletasks()
+                tabelle = dialog.stufen_tabelle
+                zeile = tuple(str(tabelle.grid_slaves(row=1, column=spalte)[0].cget("text"))
+                              for spalte in range(5))
+                hinweise = [str(widget.cget("text")) for widget in dialog.gruppen_inhalt.winfo_children()
+                            if isinstance(widget, tk.ttk.Label)]
+                standard = (tuple(dialog.hinzufuegen), dialog.hinzufuegen[5].get(),
+                            dialog.entfernen[20].get())
+                tabelle.grid_slaves(row=1, column=4)[0].invoke()
+                dialog.speichern()
+                beobachtet.append((zeile, hinweise, standard, dialog._auswahl_erstellen()))
+            finally:
+                dialog.cancel()
+
+        anwendung.after(50, bedienen)
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.momentaufnahme_laden", return_value=snapshot), \
+             patch("nami_easyverein_sync.oberflaeche.dialoge.aenderungen_ausfuehren") as schreiben, \
+             patch("nami_easyverein_sync.oberflaeche.dialoge.AenderungsVorschauDialog", return_value=SimpleNamespace(result=None)) as vorschau:
+            AbweichungenBearbeitenDialog(anwendung, "1", ("1", "pass"), "token", einstellungen)
+        zeile, hinweise, standard, auswahl = beobachtet[0]
+        self.assertEqual(zeile, ("Leiter", "Ja", "Leitung\nnicht zugeordnet", "Abweichung", "Hinzufügen"))
+        self.assertTrue(any("nur die Leitergruppe" in text for text in hinweise))
+        self.assertEqual(standard, ((5,), False, False))
+        self.assertEqual(auswahl, Auswahl(hinzufuegen=(5,)))
+        self.assertIn("Gruppe hinzufügen: Leitung", vorschau.call_args.args[1])
+        schreiben.assert_not_called()
+
+    def test_unvollstaendige_feldauswahl_wird_nicht_stillschweigend_uebergangen(self):
+        anwendung = self.anwendung
+        nami = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv", id=1)
+        easy = EasyVereinMitglied(vorname="Anne", nachname="Muster",
+                                  gruppen_ids=frozenset({10}), id=2, kontakt_id=3)
+        snapshot = Momentaufnahme(nami, easy, (
+            AktuelleGruppenzuordnung(20, Gruppe(10, "Andere"), None, None),
+        ))
+        beobachtet = []
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children()
+                          if isinstance(w, AbweichungenBearbeitenDialog))
+            if dialog.momentaufnahme is None:
+                anwendung.after(50, bedienen)
+                return
+            quelle, wert, _, _, _ = dialog.felder["vorname"]
+            quelle.set("NaMi")
+            dialog._quelle_geaendert("vorname")
+            dialog.entfernen[20].set(True)
+            try:
+                dialog._auswahl_erstellen()
+            except ValueError as fehler:
+                beobachtet.append(str(fehler))
+            quelle.set("Nicht ändern")
+            dialog._quelle_geaendert("vorname")
+            beobachtet.append((wert.get(), dialog._auswahl_erstellen()))
+            dialog.cancel()
+
+        anwendung.after(50, bedienen)
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.momentaufnahme_laden", return_value=snapshot):
+            AbweichungenBearbeitenDialog(anwendung, "1", ("1", "pass"), "token", Einstellungen())
+        self.assertIn("Vorname: Zielsystem auswählen", beobachtet[0])
+        self.assertEqual(beobachtet[1], ("", Auswahl(entfernen=(20,))))
+
+    def test_abweichungsdialog_teilfehler_sperrt_erneute_uebertragung(self):
+        anwendung = self.anwendung
+        nami = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv", id=1)
+        easy = EasyVereinMitglied(vorname="Anne", nachname="Muster",
+                                  gruppen_ids=frozenset(), id=2, kontakt_id=3)
+        snapshot = Momentaufnahme(nami, easy, ())
+        beobachtet = []
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children()
+                          if isinstance(w, AbweichungenBearbeitenDialog))
+            if dialog.momentaufnahme is None:
+                anwendung.after(50, bedienen)
+                return
+            quelle, _wert, _nami_ziel, easy_ziel, _eingabe = dialog.felder["vorname"]
+            quelle.set("NaMi")
+            dialog._quelle_geaendert("vorname")
+            easy_ziel.set(True)
+            dialog.speichern()
+            anwendung.after(150, pruefen)
+
+        def pruefen():
+            dialog = next(w for w in anwendung.winfo_children()
+                          if isinstance(w, AbweichungenBearbeitenDialog))
+            if dialog.laeuft:
+                anwendung.after(50, pruefen)
+                return
+            beobachtet.append((dialog.schreibversuch, str(dialog.speichern_button["state"])))
+            dialog.speichern()
+            dialog.cancel()
+
+        anwendung.after(50, bedienen)
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.momentaufnahme_laden", return_value=snapshot), \
+             patch("nami_easyverein_sync.oberflaeche.dialoge.aenderungen_ausfuehren", side_effect=Schreibfehler("Unklar")) as schreiben, \
+             patch("nami_easyverein_sync.oberflaeche.dialoge.AenderungsVorschauDialog", return_value=SimpleNamespace(result=True)), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showerror"):
+            dialog = AbweichungenBearbeitenDialog(
+                anwendung, "1", ("1", "pass"), "token", Einstellungen(),
+            )
+        self.assertEqual(dialog.result, (True, False))
+        self.assertEqual(beobachtet, [(True, "disabled")])
+        schreiben.assert_called_once()
+
+    def test_dialog_schreibt_nach_bestaetigung_in_simulierte_apis(self):
+        anwendung = self.anwendung
+        nami = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv", id=1)
+        easy = EasyVereinMitglied(vorname="Anne", nachname="Muster",
+                                  gruppen_ids=frozenset(), id=2, kontakt_id=3)
+        snapshot = Momentaufnahme(nami, easy, ())
+        fake_nami = MagicMock()
+        fake_nami.grpId = 12
+        fake_nami.s.get.return_value = {
+            "id": 1, "mitgliedsNummer": 1, "status": "Aktiv", "version": 2,
+            "vorname": "Anna", "nachname": "Muster", "geburtsDatum": None,
+            "eintrittsdatum": None, "strasse": "", "plz": "", "ort": "",
+        }
+        fake_nami._check_response.side_effect = lambda antwort: antwort
+        nami_request = fake_nami.s.request
+        session = MagicMock()
+        seite = MagicMock(status_code=200, headers={})
+        seite.json.return_value = {
+            "results": [{"id": 2, "contact_details":
+                         "https://easyverein.com/api/v3.0/contact-details/3"}],
+            "next": None,
+        }
+        session.get.return_value = seite
+        antwort = MagicMock(status_code=200)
+        antwort.json.return_value = {"id": 3}
+        session.request.return_value = antwort
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children()
+                          if isinstance(w, AbweichungenBearbeitenDialog))
+            if dialog.momentaufnahme is None:
+                anwendung.after(50, bedienen)
+                return
+            quelle, wert, nami_ziel, easy_ziel, _eingabe = dialog.felder["vorname"]
+            quelle.set("Neuer Wert")
+            dialog._quelle_geaendert("vorname")
+            wert.set("Anika")
+            nami_ziel.set(True)
+            easy_ziel.set(True)
+            dialog.speichern()
+
+        anwendung.after(50, bedienen)
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.momentaufnahme_laden", return_value=snapshot), \
+             patch("nami_easyverein_sync.aenderungen.momentaufnahme_laden", return_value=snapshot), \
+             patch("nami_easyverein_sync.nami_service.NaMi", return_value=fake_nami), \
+             patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory, \
+             patch("nami_easyverein_sync.aenderungen.mitglieder_laden", return_value=[replace(nami, vorname="Anika")]), \
+             patch("nami_easyverein_sync.aenderungen.einzelmitglied_laden", return_value=replace(easy, vorname="Anika")), \
+             patch("nami_easyverein_sync.aenderungen.mitgliedsgruppen_laden", return_value=()), \
+             patch("nami_easyverein_sync.oberflaeche.dialoge.AenderungsVorschauDialog", return_value=SimpleNamespace(result=True)):
+            factory.return_value.__enter__.return_value = session
+            dialog = AbweichungenBearbeitenDialog(
+                anwendung, "1", ("1", "pass"), "token", Einstellungen(),
+            )
+        self.assertEqual(dialog.result, (True, True))
+        self.assertEqual(nami_request.call_args.kwargs["json"]["vorname"], "Anika")
+        self.assertEqual(session.request.call_args.args[0], "PATCH")
+        self.assertEqual(session.request.call_args.kwargs["json"], {"first_name": "Anika"})
+
+    def test_vorschau_bleibt_bei_vielen_aenderungen_scrollbar(self):
+        anwendung = self.anwendung
+        beobachtet = []
+
+        def pruefen():
+            dialog = next(w for w in anwendung.winfo_children()
+                          if isinstance(w, AenderungsVorschauDialog))
+            dialog.geometry("480x340")
+            dialog.update_idletasks()
+            beobachtet.append(dialog.ansicht.yview()[1] < 1)
+            dialog.cancel()
+
+        anwendung.after(50, pruefen)
+        dialog = AenderungsVorschauDialog(anwendung, "\n".join(f"Änderung {i}" for i in range(100)))
+        self.assertIsNone(dialog.result)
+        self.assertEqual(beobachtet, [True])
+
+    def test_abweichung_schreibfehler_startet_erneutes_einlesen(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
+        anwendung.mitglieder = [m]
+        anwendung.easy_abgeglichen = True
+        anwendung.easy_status["1"] = EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN
+        anwendung.datenvergleiche["1"] = Datenvergleich((
+            Feldvergleich("Vorname", "Anna", "Anne", "Abweichung"),
+        ))
+        anwendung.anzeigen()
+        anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
+        with patch("nami_easyverein_sync.oberflaeche.fenster.schluessel_laden", return_value="token"), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.zugangsdaten_laden", return_value=("1", "pass")), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.AbweichungenBearbeitenDialog", return_value=SimpleNamespace(result=(True, False))), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showwarning"), \
+             patch.object(anwendung, "starten") as starten:
+            anwendung.abweichungen_bearbeiten()
+        starten.assert_called_once_with(nach_aenderung=True)
+        self.assertFalse(anwendung.easy_abgeglichen)
+        self.assertEqual(anwendung.datenvergleiche, {})
+        self.assertEqual(anwendung.mitglieder, [])
+
+    def test_neuladen_nach_aenderung_meldet_threadfehler(self):
+        anwendung = self.anwendung
+        with patch("nami_easyverein_sync.oberflaeche.fenster.zugangsdaten_laden", return_value=("1", "pass")), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.threading.Thread") as thread, \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showerror") as fehler:
+            thread.return_value.start.side_effect = RuntimeError("Thread nicht verfügbar")
+            anwendung.starten(nach_aenderung=True)
+        self.assertFalse(anwendung.laeuft)
+        self.assertFalse(anwendung.nach_aenderung_abgleichen)
+        self.assertEqual(str(anwendung.laden["state"]), "normal")
+        fehler.assert_called_once()
+
     def test_schreibfehler_setzt_abgleich_zurueck_und_sperrt_erneuten_versuch(self):
         anwendung = self.anwendung
         m = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
@@ -456,8 +943,8 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.easy_abgeglichen = True
         anwendung.anzeigen()
         anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
-        with patch("app.schluessel_laden", return_value="token"), \
-             patch("app.MitgliedAnlegenDialog", return_value=SimpleNamespace(result=(True, False))):
+        with patch("nami_easyverein_sync.oberflaeche.fenster.schluessel_laden", return_value="token"), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.MitgliedAnlegenDialog", return_value=SimpleNamespace(result=(True, False))):
             anwendung.anlage_oeffnen()
         self.assertFalse(anwendung.easy_abgeglichen)
         self.assertIn("1", anwendung.anlage_gesperrt)
@@ -503,7 +990,7 @@ class AnmeldungTests(unittest.TestCase):
             dialog.ok()
 
         anwendung.after(50, bedienen)
-        with patch("app.mitglied_anlegen"):
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.mitglied_anlegen"):
             dialog = MitgliedAnlegenDialog(anwendung, m, Einstellungen(gruppen={
                 "Wölfling": Gruppe(1, "Wölflinge"), "Jungpfadfinder": Gruppe(2, "Jupfis"),
                 "Pfadfinder": Gruppe(3, "Pfadis"), "Rover": Gruppe(4, "Rover"),
@@ -533,7 +1020,7 @@ class AnmeldungTests(unittest.TestCase):
             dialog.after(300, nach_fehler)
 
         anwendung.after(50, bedienen)
-        with patch("app.mitglied_anlegen", side_effect=AnlageFehler("Dublettenprüfung fehlgeschlagen")):
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.mitglied_anlegen", side_effect=AnlageFehler("Dublettenprüfung fehlgeschlagen")):
             dialog = MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
         self.assertEqual(beobachtet, [1, "Korrigierbar", "Dublettenprüfung fehlgeschlagen", "normal"])
         self.assertIsNone(dialog.result)
@@ -556,7 +1043,7 @@ class AnmeldungTests(unittest.TestCase):
             dialog.after(300, nach_fehler)
 
         anwendung.after(50, bedienen)
-        with patch("app.mitglied_anlegen", side_effect=AnlageFehler(
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.mitglied_anlegen", side_effect=AnlageFehler(
                 "Kontakt angelegt; Mitglied prüfen.", schreibversuch=True)) as anlegen:
             MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
         self.assertEqual(beobachtet, ["Kontakt angelegt; Mitglied prüfen.", "disabled",
@@ -590,7 +1077,7 @@ class AnmeldungTests(unittest.TestCase):
             dialog.after(200, waehrenddessen)
 
         anwendung.after(50, bedienen)
-        with patch("app.mitglied_anlegen", side_effect=anlegen) as aufruf:
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.mitglied_anlegen", side_effect=anlegen) as aufruf:
             dialog = MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
         self.assertEqual(beobachtet, [1, "Dublettenprüfung läuft …", "disabled"])
         aufruf.assert_called_once()
@@ -613,8 +1100,8 @@ class AnmeldungTests(unittest.TestCase):
             dialog.after(300, nach_abruf)
 
         anwendung.after(50, bedienen)
-        with patch("app.gruppen_laden", return_value=[Gruppe(4, "Rover"), Gruppe(8, "Weitere")]), \
-             patch("app.mitglied_anlegen"):
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.gruppen_laden", return_value=[Gruppe(4, "Rover"), Gruppe(8, "Weitere")]), \
+             patch("nami_easyverein_sync.oberflaeche.dialoge.mitglied_anlegen"):
             dialog = MitgliedAnlegenDialog(anwendung, m, Einstellungen(gruppen={
                 "Rover": Gruppe(4, "Rover"),
             }), "token")
@@ -638,7 +1125,7 @@ class AnmeldungTests(unittest.TestCase):
             dialog.after(300, nach_fehler)
 
         anwendung.after(50, bedienen)
-        with patch("app.gruppen_laden", side_effect=RuntimeError("nicht anzeigen")):
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.gruppen_laden", side_effect=RuntimeError("nicht anzeigen")):
             MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
         self.assertEqual(beobachtet, [
             "test-anmeldung", "Gruppen konnten nicht geladen werden (RuntimeError).", "normal",
@@ -657,7 +1144,7 @@ class AnmeldungTests(unittest.TestCase):
             dialog.cancel()
 
         anwendung.after(50, bedienen)
-        with patch("app.threading.Thread") as thread, patch("app.mitglied_anlegen") as anlegen:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.threading.Thread") as thread, patch("nami_easyverein_sync.oberflaeche.dialoge.mitglied_anlegen") as anlegen:
             thread.return_value.start.side_effect = RuntimeError("Thread nicht verfügbar")
             MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
         self.assertIn("konnte nicht gestartet", beobachtet[0])
@@ -671,9 +1158,9 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.easy_abgeglichen = True
         anwendung.anzeigen()
         anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
-        with patch("app.schluessel_laden", return_value="token"), \
-             patch("app.MitgliedAnlegenDialog", return_value=SimpleNamespace(result=None)), \
-             patch("app.threading.Thread") as thread:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.schluessel_laden", return_value="token"), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.MitgliedAnlegenDialog", return_value=SimpleNamespace(result=None)), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.threading.Thread") as thread:
             anwendung.anlage_oeffnen()
         thread.assert_not_called()
 
@@ -686,7 +1173,7 @@ class AnmeldungTests(unittest.TestCase):
             dialog.cancel()
 
         anwendung.after(50, abbrechen)
-        with patch("app.mitglied_anlegen") as anlegen:
+        with patch("nami_easyverein_sync.oberflaeche.dialoge.mitglied_anlegen") as anlegen:
             dialog = MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
         anlegen.assert_not_called()
         self.assertIsNone(dialog.result)
@@ -735,10 +1222,10 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.easy_abgeglichen = True
         anwendung.anzeigen()
         anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
-        with patch("app.schluessel_laden", return_value="token"), \
-             patch("app.MitgliedAnlegenDialog", return_value=SimpleNamespace(result=(True, True))), \
+        with patch("nami_easyverein_sync.oberflaeche.fenster.schluessel_laden", return_value="token"), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.MitgliedAnlegenDialog", return_value=SimpleNamespace(result=(True, True))), \
              patch.object(anwendung, "abgleichen") as abgleich, \
-             patch("app.messagebox.showinfo"):
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showinfo"):
             anwendung.anlage_oeffnen()
         abgleich.assert_called_once()
         self.assertIn("1", anwendung.anlage_gesperrt)
@@ -780,10 +1267,10 @@ class AnmeldungTests(unittest.TestCase):
             dialog.ok()
 
         anwendung.after(50, bestaetigen)
-        with patch("app.schluessel_laden", return_value="token"), \
-             patch("easyverein_service.requests.Session") as factory, \
+        with patch("nami_easyverein_sync.oberflaeche.fenster.schluessel_laden", return_value="token"), \
+             patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory, \
              patch.object(anwendung, "abgleichen") as abgleich, \
-             patch("app.messagebox.showinfo"):
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showinfo"):
             factory.return_value.__enter__.return_value = session
             anwendung.anlage_oeffnen()
         self.assertEqual(session.post.call_count, 3)
@@ -841,6 +1328,23 @@ class AnmeldungTests(unittest.TestCase):
         self.assertIn("mehrfach", anwendung.datenvergleiche["1"].grund)
         self.assertEqual(anwendung._vergleich_status_fuer(anwendung.mitglieder[0]),
                          "Nicht vollständig prüfbar")
+
+    def test_inaktive_dublette_sperrt_vergleichsdaten_des_aktiven_mitglieds(self):
+        anwendung = self.anwendung
+        anwendung.mitglieder = [
+            Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv", nummer_mehrfach=True),
+            Mitglied("2", "Ben", "Muster", None, "", "", "Aktiv"),
+        ]
+        ergebnis = Abgleichsergebnis({
+            "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+            "2": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+        }, False, mitglieder={"1": EasyVereinMitglied(), "2": EasyVereinMitglied()})
+        with patch("nami_easyverein_sync.oberflaeche.fenster.mitgliedsnummern_laden", return_value=ergebnis) as laden:
+            anwendung.easy_im_hintergrund("token")
+        self.assertEqual(laden.call_args.kwargs["nummern"], {"2"})
+        anwendung.easy_ergebnis_pruefen()
+        self.assertIn("mehrfach", anwendung.datenvergleiche["1"].grund)
+        self.assertFalse(anwendung.datenvergleiche["1"].hat_abweichungen)
 
     def test_gleiche_vergleichsfelder_ausblenden_und_wieder_einblenden(self):
         anwendung = self.anwendung
@@ -1156,7 +1660,7 @@ class AnmeldungTests(unittest.TestCase):
         self.assertIn("Noch keine Mitglieder geladen", anwendung.liste_meldung.get())
         anwendung.nami_geladen = True
         anwendung.anzeigen()
-        self.assertIn("NaMi hat keine Mitglieder zurückgegeben", anwendung.liste_meldung.get())
+        self.assertIn("NaMi hat keine aktiven Mitglieder zurückgegeben", anwendung.liste_meldung.get())
         anwendung.mitglieder = [
             Mitglied("1", "Anna", "Muster", None, "Normal", "Rover", "Aktiv")
         ]
@@ -1274,9 +1778,9 @@ class AnmeldungTests(unittest.TestCase):
             "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
         }
         anwendung.filter["Status"].set("Alle")
-        with patch("app.schluessel_laden", return_value="test-token"), \
-             patch("app.threading.Thread"), \
-             patch("app.messagebox.showerror") as anzeigen:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.schluessel_laden", return_value="test-token"), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.threading.Thread"), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showerror") as anzeigen:
             anwendung.abgleichen()
             anwendung.easy_ergebnisse.put((None, "Testfehler", None))
             anwendung.easy_ergebnis_pruefen()
@@ -1290,7 +1794,7 @@ class AnmeldungTests(unittest.TestCase):
     def test_erneuerungshinweis_wird_angezeigt(self):
         anwendung = self.anwendung
         anwendung.easy_ergebnisse.put((Abgleichsergebnis({}, True), None, None))
-        with patch("app.messagebox.showwarning") as warnung:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showwarning") as warnung:
             anwendung.easy_ergebnis_pruefen()
         self.assertIn("erneuern", anwendung.schluessel_status.get())
         warnung.assert_called_once()
@@ -1303,7 +1807,7 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.easy_ergebnisse.put((Abgleichsergebnis({
             "1": EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR.value
         }, False, felder), None, None))
-        with patch("app.messagebox.showwarning") as warnung:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showwarning") as warnung:
             anwendung.easy_ergebnis_pruefen()
         zeilen = anwendung.tabelle.get_children()
         self.assertEqual(len(zeilen), 1)
@@ -1330,7 +1834,7 @@ class AnmeldungTests(unittest.TestCase):
         anwendung = self.anwendung
         felder = (FeldzuordnungOhneMitglied(11, "1"),)
         anwendung.easy_ergebnisse.put((Abgleichsergebnis({}, True, felder), None, None))
-        with patch("app.messagebox.showwarning") as warnung:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showwarning") as warnung:
             anwendung.easy_ergebnis_pruefen()
         warnung.assert_called_once()
         self.assertIn("Erneuerung", warnung.call_args.args[1])
@@ -1340,9 +1844,9 @@ class AnmeldungTests(unittest.TestCase):
     def test_abgelehnter_schluessel_wird_verstaendlich_gemeldet(self):
         anwendung = self.anwendung
         fehler = HTTPError(response=SimpleNamespace(status_code=401))
-        with patch("app.mitgliedsnummern_laden", side_effect=fehler):
+        with patch("nami_easyverein_sync.oberflaeche.fenster.mitgliedsnummern_laden", side_effect=fehler):
             anwendung.easy_im_hintergrund("test-token")
-        with patch("app.messagebox.showerror") as anzeigen:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showerror") as anzeigen:
             anwendung.easy_ergebnis_pruefen()
         self.assertIn("abgelehnt", anwendung.schluessel_status.get())
         self.assertIn("ersetzen", anzeigen.call_args.args[1])
@@ -1354,9 +1858,9 @@ class AnmeldungTests(unittest.TestCase):
             "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
         }
         anwendung.easy_unzugeordnet = (FeldzuordnungOhneMitglied(11, "1"),)
-        with patch("app.simpledialog.askstring", return_value="neuer-test-token"), \
-             patch("app.schluessel_speichern") as speichern, \
-             patch("app.messagebox.showinfo"):
+        with patch("nami_easyverein_sync.oberflaeche.fenster.simpledialog.askstring", return_value="neuer-test-token"), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.schluessel_speichern") as speichern, \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showinfo"):
             anwendung.schluessel_eingeben()
         speichern.assert_called_once_with("neuer-test-token")
         self.assertEqual(anwendung.easy_status, {})
@@ -1371,12 +1875,12 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.feldname_eingabe.set("Neue Nummer")
         anwendung._gruppen_anzeigen([Gruppe(42, "Rovergruppe")], {}, geladen=True)
         anwendung.gruppen_auswahl["Rover"].set("Rovergruppe (ID 42)")
-        with patch("app.einstellungen_speichern") as speichern:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.einstellungen_speichern") as speichern:
             anwendung.einstellungen_anwenden()
         speichern.assert_called_once_with(Einstellungen("Neue Nummer", {"Rover": Gruppe(42, "Rovergruppe")}))
         self.assertFalse(anwendung.easy_abgeglichen)
         self.assertEqual(anwendung.easy_status, {})
-        with patch("app.mitgliedsnummern_laden", return_value=Abgleichsergebnis({}, False)) as laden:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.mitgliedsnummern_laden", return_value=Abgleichsergebnis({}, False)) as laden:
             anwendung.easy_im_hintergrund("test-token")
         laden.assert_called_once_with(
             "test-token", feldname="Neue Nummer", nummern=set(), gruppen_ids={42}
@@ -1402,8 +1906,8 @@ class AnmeldungTests(unittest.TestCase):
         anwendung = self.anwendung
         anwendung.einstellungen_oeffnen()
         anwendung.feldname_eingabe.set("Neue Nummer")
-        with patch("app.UngespeicherteEinstellungenDialog") as dialog, \
-             patch("app.einstellungen_speichern") as speichern:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.UngespeicherteEinstellungenDialog") as dialog, \
+             patch("nami_easyverein_sync.oberflaeche.fenster.einstellungen_speichern") as speichern:
             dialog.return_value.result = None
             self.assertFalse(anwendung.einstellungen_schliessen())
             self.assertEqual(anwendung.einstellungen_fenster.state(), "normal")
@@ -1414,8 +1918,8 @@ class AnmeldungTests(unittest.TestCase):
             self.assertEqual(anwendung.einstellungen_fenster.state(), "withdrawn")
         anwendung.einstellungen_oeffnen()
         anwendung.feldname_eingabe.set("Verwerfen")
-        with patch("app.UngespeicherteEinstellungenDialog") as dialog, \
-             patch("app.einstellungen_speichern") as speichern:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.UngespeicherteEinstellungenDialog") as dialog, \
+             patch("nami_easyverein_sync.oberflaeche.fenster.einstellungen_speichern") as speichern:
             dialog.return_value.result = False
             self.assertTrue(anwendung.einstellungen_schliessen())
             speichern.assert_not_called()
@@ -1454,7 +1958,7 @@ class AnmeldungTests(unittest.TestCase):
     def test_unveraenderte_einstellungen_schliessen_ohne_rueckfrage(self):
         anwendung = self.anwendung
         anwendung.einstellungen_oeffnen()
-        with patch("app.UngespeicherteEinstellungenDialog") as dialog:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.UngespeicherteEinstellungenDialog") as dialog:
             self.assertTrue(anwendung.einstellungen_schliessen())
         dialog.assert_not_called()
 
@@ -1462,9 +1966,9 @@ class AnmeldungTests(unittest.TestCase):
         anwendung = self.anwendung
         anwendung.einstellungen_oeffnen()
         anwendung.feldname_eingabe.set("Neu")
-        with patch("app.UngespeicherteEinstellungenDialog") as dialog, \
-             patch("app.einstellungen_speichern", side_effect=OSError), \
-             patch("app.messagebox.showerror"):
+        with patch("nami_easyverein_sync.oberflaeche.fenster.UngespeicherteEinstellungenDialog") as dialog, \
+             patch("nami_easyverein_sync.oberflaeche.fenster.einstellungen_speichern", side_effect=OSError), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showerror"):
             dialog.return_value.result = True
             self.assertFalse(anwendung.einstellungen_schliessen())
         self.assertEqual(anwendung.einstellungen_fenster.state(), "normal")
@@ -1475,7 +1979,7 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.einstellungen_oeffnen()
         anwendung._gruppen_anzeigen([Gruppe(42, "Rover")], {}, geladen=True)
         anwendung.gruppen_auswahl["Rover"].set("Rover (ID 42)")
-        with patch("app.UngespeicherteEinstellungenDialog") as dialog, \
+        with patch("nami_easyverein_sync.oberflaeche.fenster.UngespeicherteEinstellungenDialog") as dialog, \
              patch.object(anwendung, "destroy") as schliessen:
             dialog.return_value.result = None
             anwendung.schliessen()
@@ -1595,14 +2099,14 @@ class AnmeldungTests(unittest.TestCase):
         anwendung = self.anwendung
         anwendung.einstellungen = Einstellungen(gruppen={"Rover": Gruppe(42, "Rover")})
         anwendung.einstellungen_oeffnen()
-        with patch("app.schluessel_laden", return_value="test-token"), \
-             patch("app.threading.Thread") as thread:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.schluessel_laden", return_value="test-token"), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.threading.Thread") as thread:
             anwendung.gruppen_abrufen()
         thread.assert_called_once()
         self.assertTrue(anwendung.laeuft)
         self.assertEqual(str(anwendung.einstellungen_speichern_button["state"]), "disabled")
         anwendung.gruppen_ergebnisse.put((None, "Gruppenabruf fehlgeschlagen"))
-        with patch("app.messagebox.showerror") as fehler:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showerror") as fehler:
             anwendung.gruppen_ergebnis_pruefen()
         fehler.assert_called_once()
         self.assertFalse(anwendung.laeuft)
@@ -1615,7 +2119,7 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.easy_status = {"1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value}
         anwendung._gruppen_anzeigen([Gruppe(42, "Rover")], {}, geladen=True)
         anwendung.gruppen_auswahl["Rover"].set("Rover (ID 42)")
-        with patch("app.einstellungen_speichern"):
+        with patch("nami_easyverein_sync.oberflaeche.fenster.einstellungen_speichern"):
             anwendung.einstellungen_anwenden()
         self.assertFalse(anwendung.easy_abgeglichen)
         self.assertEqual(anwendung.easy_status, {})
@@ -1626,8 +2130,8 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.einstellungen_oeffnen()
         anwendung.feldname_eingabe.set("Anderes Feld")
         anwendung.easy_abgeglichen = True
-        with patch("app.einstellungen_speichern", side_effect=OSError), \
-             patch("app.messagebox.showerror") as fehler:
+        with patch("nami_easyverein_sync.oberflaeche.fenster.einstellungen_speichern", side_effect=OSError), \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showerror") as fehler:
             anwendung.einstellungen_anwenden()
         fehler.assert_called_once()
         self.assertEqual(anwendung.einstellungen, Einstellungen())
