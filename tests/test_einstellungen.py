@@ -25,7 +25,7 @@ class EinstellungenTests(unittest.TestCase):
             }), encoding="utf-8")
 
             modul = runpy.run_path(str(moduldatei))
-            self.assertEqual(modul["PFAD"], bisheriger_pfad)
+            self.assertEqual(modul["PFAD"], bisheriger_pfad.resolve())
             bisher = modul["laden"]()
             self.assertEqual(bisher.feldname, "Bisheriges Feld")
             self.assertEqual(bisher.gruppen["Rover"].id, 42)
