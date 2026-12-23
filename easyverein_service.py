@@ -9,11 +9,11 @@ from urllib.parse import parse_qs, urlsplit
 import requests
 from keyring.backends.Windows import WinVaultKeyring
 
+from einstellungen import STANDARD_FELD, Gruppe
 
 _BASE_URL = "https://easyverein.com/api/v3.0"
 _SERVICE = "NaMi-Mitgliederliste"
 _USER = "easyVerein-API"
-_FELD = "DPSG Mitglieds-Nr."
 
 
 class EasyVereinFehler(Exception):
@@ -168,22 +168,42 @@ def _abgleichsstatus_erstellen(
     return ergebnis
 
 
-def mitgliedsnummern_laden(schluessel: str, heute: date | None = None) -> Abgleichsergebnis:
+def gruppen_laden(schluessel: str) -> list[Gruppe]:
+    """Lädt verfügbare easyVerein-Mitgliedergruppen lesend."""
+    with requests.Session() as session:
+        session.headers.update({"Authorization": f"Bearer {schluessel}"})
+        daten, _ = _seiten(session, "member-group", {"query": "{id,name}"})
+    gruppen = []
+    ids = set()
+    for gruppe in daten:
+        id_ = gruppe.get("id")
+        name = gruppe.get("name")
+        if (type(id_) is not int or id_ <= 0 or id_ in ids
+                or not isinstance(name, str) or not name.strip()):
+            raise EasyVereinFehler("easyVerein lieferte eine ungültige Mitgliedergruppe.")
+        ids.add(id_)
+        gruppen.append(Gruppe(id_, name))
+    return sorted(gruppen, key=lambda gruppe: (gruppe.name.casefold(), gruppe.id))
+
+
+def mitgliedsnummern_laden(
+    schluessel: str, heute: date | None = None, *, feldname: str = STANDARD_FELD
+) -> Abgleichsergebnis:
     """Gleicht DPSG-Mitgliedsnummern lesend mit aktiven easyVerein-Mitgliedern ab."""
     heute = heute or date.today()
     with requests.Session() as session:
         session.headers.update({"Authorization": f"Bearer {schluessel}"})
         felder, feld_empfehlung = _seiten(session, "custom-field", {
-            "query": "{id,name,kind}", "name": _FELD, "kind": "e",
+            "query": "{id,name,kind}", "name": feldname, "kind": "e",
         })
-        passende = [feld for feld in felder if feld["name"] == _FELD and feld["kind"] == "e"]
+        passende = [feld for feld in felder if feld["name"] == feldname and feld["kind"] == "e"]
         if (
             len(passende) != 1
             or isinstance(passende[0]["id"], bool)
             or not isinstance(passende[0]["id"], int)
             or passende[0]["id"] <= 0
         ):
-            raise EasyVereinFehler("Das individuelle DPSG-Feld wurde nicht eindeutig gefunden.")
+            raise EasyVereinFehler("Das eingestellte Mitgliedsnummernfeld wurde nicht eindeutig gefunden.")
         feld_id = passende[0]["id"]
         mitglieder, mitglieder_empfehlung = _seiten(session, "member", {
             "query": "{id,join_date,resignation_date,is_application}",

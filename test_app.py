@@ -2,14 +2,16 @@ import queue
 import tkinter as tk
 import unittest
 from datetime import date
+from tkinter import font as tkfont
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from marshmallow import ValidationError
 from requests import HTTPError
 
-from app import Anwendung, validierungsdetails
+from app import Anwendung, UngespeicherteEinstellungenDialog, validierungsdetails
 from easyverein_service import Abgleichsergebnis, EasyVereinStatus, FeldzuordnungOhneMitglied
+from einstellungen import Einstellungen, Gruppe
 from nami_service import Mitglied
 
 
@@ -35,6 +37,9 @@ class FehlermeldungTests(unittest.TestCase):
 
 class AnmeldungTests(unittest.TestCase):
     def setUp(self):
+        patcher = patch("app.einstellungen_laden", return_value=Einstellungen())
+        patcher.start()
+        self.addCleanup(patcher.stop)
         patcher = patch("app.schluessel_laden", return_value=None)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -53,9 +58,10 @@ class AnmeldungTests(unittest.TestCase):
             self.anwendung.after_cancel(timer)
         self.anwendung.destroy()
 
-    def test_ohne_zugangsdaten_hat_speichern_button_den_fokus(self):
+    def test_ohne_zugangsdaten_hat_einstellungen_button_den_fokus(self):
         self.anwendung.update()
-        self.assertEqual(self.anwendung.focus_lastfor(), self.anwendung.zugangsdaten_button)
+        self.assertEqual(self.anwendung.focus_lastfor(), self.anwendung.einstellungen_button)
+        self.assertIn("in den Einstellungen speichern", self.anwendung.meldung.get())
 
     def test_mit_zugangsdaten_hat_laden_button_den_fokus(self):
         with patch("app.zugangsdaten_laden", return_value=("123", "testpasswort")):
@@ -64,10 +70,17 @@ class AnmeldungTests(unittest.TestCase):
             zweite_anwendung.update()
             self.assertEqual(zweite_anwendung.focus_lastfor(), zweite_anwendung.laden)
             self.assertIn("Gültigkeit nicht geprüft", zweite_anwendung.zugangsdaten_status.get())
+            self.assertIn("Zugangsdaten gespeichert", zweite_anwendung.meldung.get())
         finally:
             for timer in zweite_anwendung.tk.splitlist(zweite_anwendung.tk.call("after", "info")):
                 zweite_anwendung.after_cancel(timer)
             zweite_anwendung.destroy()
+
+    def test_abruf_und_abgleich_sind_im_selben_aktionsbereich(self):
+        anwendung = self.anwendung
+        self.assertIs(anwendung.laden.master, anwendung.abgleich_button.master)
+        self.assertEqual(anwendung.laden.grid_info()["row"], anwendung.abgleich_button.grid_info()["row"])
+        self.assertLess(anwendung.laden.grid_info()["column"], anwendung.abgleich_button.grid_info()["column"])
 
     def test_strg_c_kopiert_zelle_unter_maus_in_markierter_zeile(self):
         anwendung = self.anwendung
@@ -484,6 +497,209 @@ class AnmeldungTests(unittest.TestCase):
         self.assertEqual(anwendung.easy_status, {})
         self.assertEqual(anwendung.easy_unzugeordnet, ())
         self.assertIn("Gültigkeit nicht geprüft", anwendung.schluessel_status.get())
+
+    def test_einstellungen_speichern_aendert_feld_und_setzt_abgleich_zurueck(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen_oeffnen()
+        anwendung.easy_abgeglichen = True
+        anwendung.easy_status = {"1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value}
+        anwendung.feldname_eingabe.set("Neue Nummer")
+        anwendung._gruppen_anzeigen([Gruppe(42, "Rovergruppe")], {}, geladen=True)
+        anwendung.gruppen_auswahl["Rover"].set("Rovergruppe (ID 42)")
+        with patch("app.einstellungen_speichern") as speichern:
+            anwendung.einstellungen_anwenden()
+        speichern.assert_called_once_with(Einstellungen("Neue Nummer", {"Rover": Gruppe(42, "Rovergruppe")}))
+        self.assertFalse(anwendung.easy_abgeglichen)
+        self.assertEqual(anwendung.easy_status, {})
+        with patch("app.mitgliedsnummern_laden", return_value=Abgleichsergebnis({}, False)) as laden:
+            anwendung.easy_im_hintergrund("test-token")
+        laden.assert_called_once_with("test-token", feldname="Neue Nummer")
+
+    def test_gruppen_abruf_behaelt_nicht_mehr_verfuegbare_zuordnung(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen = Einstellungen(gruppen={"Rover": Gruppe(42, "Alte Gruppe")})
+        anwendung.einstellungen_oeffnen()
+        anwendung.gruppen_ergebnisse.put(([Gruppe(7, "Neue Gruppe")], None))
+        anwendung.gruppen_ergebnis_pruefen()
+        self.assertIn("nicht verfügbar", anwendung.gruppen_auswahl["Rover"].get())
+        self.assertEqual(anwendung._ausgewaehlte_gruppen(), {"Rover": Gruppe(42, "Alte Gruppe")})
+
+    def test_erneutes_oeffnen_verwirft_keine_ungespeicherten_eingaben(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen_oeffnen()
+        anwendung.feldname_eingabe.set("Neuer Feldname")
+        anwendung.einstellungen_oeffnen()
+        self.assertEqual(anwendung.feldname_eingabe.get(), "Neuer Feldname")
+
+    def test_einstellungen_schliessen_fuehrt_speichern_verwerfen_oder_abbrechen_aus(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen_oeffnen()
+        anwendung.feldname_eingabe.set("Neue Nummer")
+        with patch("app.UngespeicherteEinstellungenDialog") as dialog, \
+             patch("app.einstellungen_speichern") as speichern:
+            dialog.return_value.result = None
+            self.assertFalse(anwendung.einstellungen_schliessen())
+            self.assertEqual(anwendung.einstellungen_fenster.state(), "normal")
+            speichern.assert_not_called()
+            dialog.return_value.result = True
+            self.assertTrue(anwendung.einstellungen_schliessen())
+            speichern.assert_called_once_with(Einstellungen("Neue Nummer"))
+            self.assertEqual(anwendung.einstellungen_fenster.state(), "withdrawn")
+        anwendung.einstellungen_oeffnen()
+        anwendung.feldname_eingabe.set("Verwerfen")
+        with patch("app.UngespeicherteEinstellungenDialog") as dialog, \
+             patch("app.einstellungen_speichern") as speichern:
+            dialog.return_value.result = False
+            self.assertTrue(anwendung.einstellungen_schliessen())
+            speichern.assert_not_called()
+        anwendung.einstellungen_oeffnen()
+        self.assertEqual(anwendung.feldname_eingabe.get(), "Neue Nummer")
+
+    def test_dialog_bietet_drei_funktionierende_entscheidungen(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen_oeffnen()
+        for beschriftung, erwartet in (("Speichern", True), ("Verwerfen", False), ("Abbrechen", None)):
+            with self.subTest(beschriftung=beschriftung):
+                fehler = []
+
+                def antworten():
+                    dialog = next(
+                        kind for kind in anwendung.einstellungen_fenster.winfo_children()
+                        if isinstance(kind, UngespeicherteEinstellungenDialog)
+                    )
+                    try:
+                        buttons = [
+                            button
+                            for rahmen in dialog.winfo_children()
+                            for button in rahmen.winfo_children()
+                            if button.winfo_class() == "TButton"
+                        ]
+                        next(button for button in buttons if button["text"] == beschriftung).invoke()
+                    except (StopIteration, tk.TclError) as ausnahme:
+                        fehler.append(ausnahme)
+                        dialog.cancel()
+
+                anwendung.after(50, antworten)
+                dialog = UngespeicherteEinstellungenDialog(anwendung.einstellungen_fenster)
+                self.assertEqual(fehler, [])
+                self.assertIs(dialog.result, erwartet)
+
+    def test_unveraenderte_einstellungen_schliessen_ohne_rueckfrage(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen_oeffnen()
+        with patch("app.UngespeicherteEinstellungenDialog") as dialog:
+            self.assertTrue(anwendung.einstellungen_schliessen())
+        dialog.assert_not_called()
+
+    def test_speicherfehler_beim_schliessen_laesst_fenster_offen(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen_oeffnen()
+        anwendung.feldname_eingabe.set("Neu")
+        with patch("app.UngespeicherteEinstellungenDialog") as dialog, \
+             patch("app.einstellungen_speichern", side_effect=OSError), \
+             patch("app.messagebox.showerror"):
+            dialog.return_value.result = True
+            self.assertFalse(anwendung.einstellungen_schliessen())
+        self.assertEqual(anwendung.einstellungen_fenster.state(), "normal")
+        self.assertEqual(anwendung.feldname_eingabe.get(), "Neu")
+
+    def test_hauptfenster_schuetzt_ungespeicherte_gruppenaenderung(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen_oeffnen()
+        anwendung._gruppen_anzeigen([Gruppe(42, "Rover")], {}, geladen=True)
+        anwendung.gruppen_auswahl["Rover"].set("Rover (ID 42)")
+        with patch("app.UngespeicherteEinstellungenDialog") as dialog, \
+             patch.object(anwendung, "destroy") as schliessen:
+            dialog.return_value.result = None
+            anwendung.schliessen()
+            schliessen.assert_not_called()
+        self.assertEqual(anwendung._ausgewaehlte_gruppen(), {"Rover": Gruppe(42, "Rover")})
+
+    def test_statusleiste_bei_standard_und_mindestgroesse_sichtbar(self):
+        anwendung = self.anwendung
+        for groesse in ("1320x780", "1040x680"):
+            for weitere_filter in (False, True):
+                with self.subTest(groesse=groesse, weitere_filter=weitere_filter):
+                    anwendung.geometry(groesse)
+                    if anwendung._erweiterte_filter_sichtbar != weitere_filter:
+                        anwendung._weitere_filter_umschalten()
+                    anwendung.update()
+                    for widget in (anwendung.meldung_label, anwendung.progressbar):
+                        self.assertTrue(widget.winfo_ismapped())
+                        self.assertLessEqual(
+                            widget.winfo_rooty() + widget.winfo_height(),
+                            anwendung.winfo_rooty() + anwendung.winfo_height(),
+                        )
+
+    def test_tabellenueberschriften_sind_bei_standardgroesse_vollstaendig(self):
+        anwendung = self.anwendung
+        anwendung.geometry("1320x780")
+        anwendung.update()
+        schrift = tkfont.Font(root=anwendung, font=anwendung.style.lookup("Treeview.Heading", "font"))
+        for spalte, titel in anwendung.spalten_titel.items():
+            with self.subTest(spalte=spalte):
+                self.assertGreaterEqual(
+                    anwendung.tabelle.column(spalte, "width"), schrift.measure(titel) + 14
+                )
+        self.assertAlmostEqual(anwendung.tabelle.xview()[1], 1.0)
+
+    def test_tabellenhinweis_passt_sich_der_fensterbreite_an(self):
+        anwendung = self.anwendung
+        for groesse in ("1320x780", "1040x680"):
+            with self.subTest(groesse=groesse):
+                anwendung.geometry(groesse)
+                anwendung.update()
+                hinweis = anwendung.listen_hinweis
+                self.assertLessEqual(int(hinweis["wraplength"]), hinweis.master.winfo_width())
+                self.assertLessEqual(hinweis.winfo_width(), hinweis.master.winfo_width())
+
+    def test_gruppen_laden_steht_vor_den_auswahllisten(self):
+        anwendung = self.anwendung
+        self.assertLess(
+            anwendung.gruppen_button.grid_info()["row"],
+            anwendung.gruppen_auswahl["Wölfling"].grid_info()["row"],
+        )
+
+    def test_gruppenabruf_sperrt_aktionen_und_fehler_behaelt_zuordnung(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen = Einstellungen(gruppen={"Rover": Gruppe(42, "Rover")})
+        anwendung.einstellungen_oeffnen()
+        with patch("app.schluessel_laden", return_value="test-token"), \
+             patch("app.threading.Thread") as thread:
+            anwendung.gruppen_abrufen()
+        thread.assert_called_once()
+        self.assertTrue(anwendung.laeuft)
+        self.assertEqual(str(anwendung.einstellungen_speichern_button["state"]), "disabled")
+        anwendung.gruppen_ergebnisse.put((None, "Gruppenabruf fehlgeschlagen"))
+        with patch("app.messagebox.showerror") as fehler:
+            anwendung.gruppen_ergebnis_pruefen()
+        fehler.assert_called_once()
+        self.assertFalse(anwendung.laeuft)
+        self.assertEqual(anwendung._ausgewaehlte_gruppen(), {"Rover": Gruppe(42, "Rover")})
+
+    def test_nur_gruppenaenderung_erhaelt_abgleich(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen_oeffnen()
+        anwendung.easy_abgeglichen = True
+        anwendung.easy_status = {"1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value}
+        anwendung._gruppen_anzeigen([Gruppe(42, "Rover")], {}, geladen=True)
+        anwendung.gruppen_auswahl["Rover"].set("Rover (ID 42)")
+        with patch("app.einstellungen_speichern"):
+            anwendung.einstellungen_anwenden()
+        self.assertTrue(anwendung.easy_abgeglichen)
+        self.assertIn("1", anwendung.easy_status)
+
+    def test_speicherfehler_aendert_weder_einstellungen_noch_abgleich(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen_oeffnen()
+        anwendung.feldname_eingabe.set("Anderes Feld")
+        anwendung.easy_abgeglichen = True
+        with patch("app.einstellungen_speichern", side_effect=OSError), \
+             patch("app.messagebox.showerror") as fehler:
+            anwendung.einstellungen_anwenden()
+        fehler.assert_called_once()
+        self.assertEqual(anwendung.einstellungen, Einstellungen())
+        self.assertTrue(anwendung.easy_abgeglichen)
 
 
 if __name__ == "__main__":

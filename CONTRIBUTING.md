@@ -2,7 +2,7 @@
 
 Diese Datei beschreibt die technische Einrichtung, den Aufbau und die
 Entwicklungsabläufe des Projekts. Informationen zur Bedienung stehen in der
-[README](README.md).
+[README](README.adoc).
 
 ## Voraussetzungen
 
@@ -30,9 +30,11 @@ eingerichteten `.venv`.
 | `app.py` | Tkinter-Oberfläche, Filter, Tabellen, Details und Bedienungsrückmeldungen |
 | `nami_service.py` | NaMi-Zugangsdaten, Abruf und Normalisierung der Mitglieds- und Tätigkeitsdaten |
 | `easyverein_service.py` | easyVerein-API, Validierung der Antworten und Abgleichstatus |
+| `einstellungen.py` | Projektlokale Einstellungen und Stufenzuordnungen ohne Zugangsdaten |
 | `test_app.py` | Tests der Oberfläche und ihrer Abläufe |
 | `test_nami_service.py` | Tests des NaMi-Dienstes |
 | `test_easyverein_service.py` | Tests des easyVerein-Dienstes |
+| `test_einstellungen.py` | Tests der lokalen Einstellungsdatei |
 | `pyproject.toml` | Projektmetadaten und direkte Abhängigkeiten |
 | `uv.lock` | Reproduzierbare Abhängigkeitsversionen |
 | `.github/workflows/tests.yml` | Automatischer Testlauf bei Pushes und Pull Requests |
@@ -52,6 +54,11 @@ eingerichteten `.venv`.
   Das Programm liest Mitgliedsdaten und ermittelt daraus einen Status.
 - Zugangsdaten liegen im Windows-Anmeldeinformationsspeicher. Eine `.env`-Datei
   oder weitere Umgebungsvariablen sind für den Betrieb nicht erforderlich.
+- Feldname und optionale Gruppenzuordnungen stehen ohne Zugangsdaten in der
+  Git-ignorierten `einstellungen.json` im Projektverzeichnis. Pro Stufe werden
+  Gruppen-ID und -Name gespeichert; die Zuordnungen werden derzeit nicht für
+  einen Abgleich verwendet. Fehlt die Datei, gelten Standardwerte; beschädigte
+  oder ungültige Einstellungen werden als Fehler gemeldet.
 
 ## Abhängigkeiten und Konfiguration
 
@@ -76,6 +83,9 @@ uv run python -m unittest discover -v
 GitHub Actions führt denselben Testlauf unter Windows mit Python 3.11 bei
 Pushes und Pull Requests aus. Für Änderungen an einem Dienst sollten
 insbesondere die Tests des betroffenen Dienstes ergänzt oder ausgeführt werden.
+Die Tests ersetzen API- und Zugangsdatenzugriffe durch Testdoubles. Die
+Oberflächentests benötigen eine verfügbare Tk-Oberfläche und werden andernfalls
+übersprungen.
 
 Vor einem Beitrag:
 

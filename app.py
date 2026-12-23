@@ -4,13 +4,18 @@ import tkinter as tk
 from collections import Counter
 from datetime import date
 from tkinter import messagebox, simpledialog, ttk
+from tkinter import font as tkfont
 
 from marshmallow import ValidationError
 from requests import HTTPError
 
 from easyverein_service import (
-    EasyVereinStatus, EasyVereinFehler, mitgliedsnummern_laden, schluessel_laden,
+    EasyVereinStatus, EasyVereinFehler, gruppen_laden, mitgliedsnummern_laden, schluessel_laden,
     schluessel_speichern,
+)
+from einstellungen import (
+    STUFEN, Einstellungen, Gruppe, laden as einstellungen_laden,
+    speichern as einstellungen_speichern,
 )
 from nami_service import (
     filtern, mitglieder_laden, stufen, zugangsdaten_laden, zugangsdaten_speichern,
@@ -42,8 +47,34 @@ def validierungsdetails(meldungen, pfad=""):
     return felder
 
 
+class UngespeicherteEinstellungenDialog(simpledialog.Dialog):
+    def body(self, master):
+        ttk.Label(
+            master,
+            text="Feldname oder Gruppenzuordnungen wurden geändert.\n"
+                 "Sollen diese Änderungen gespeichert werden?",
+            justify="left",
+        ).pack(anchor="w", padx=8, pady=8)
+
+    def buttonbox(self):
+        rahmen = ttk.Frame(self)
+        rahmen.pack(padx=8, pady=(0, 8), anchor="e")
+        ttk.Button(rahmen, text="Speichern", command=self.ok).pack(side="left", padx=4)
+        ttk.Button(rahmen, text="Verwerfen", command=self.verwerfen).pack(side="left", padx=4)
+        ttk.Button(rahmen, text="Abbrechen", command=self.cancel).pack(side="left", padx=4)
+        self.bind("<Return>", self.ok)
+        self.bind("<Escape>", self.cancel)
+
+    def apply(self):
+        self.result = True
+
+    def verwerfen(self):
+        self.result = False
+        self.cancel()
+
+
 class Anwendung(tk.Tk):
-    def __init__(self):
+    def __init__(self, einstellungen=None):
         super().__init__()
         self.title("NaMi-easyVerein-Sync")
         self.geometry("1320x780")
@@ -53,6 +84,8 @@ class Anwendung(tk.Tk):
         self.nami_geladen = False
         self.ergebnisse = queue.Queue()
         self.easy_ergebnisse = queue.Queue()
+        self.gruppen_ergebnisse = queue.Queue()
+        self.einstellungen = einstellungen if einstellungen is not None else einstellungen_laden()
         self.easy_status = {}
         self.easy_unzugeordnet = ()
         self.tabellen_mitglieder = {}
@@ -67,38 +100,46 @@ class Anwendung(tk.Tk):
 
         kopf = ttk.Frame(hauptbereich, style="App.TFrame")
         kopf.pack(fill="x", pady=(0, 14))
+        self.einstellungen_button = ttk.Button(
+            kopf, text="Einstellungen", command=self.einstellungen_oeffnen
+        )
+        self.einstellungen_button.pack(side="right", anchor="n")
         ttk.Label(kopf, text="Mitgliederabgleich", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             kopf,
-            text="Schritt 1: NaMi-Mitglieder laden. Optional Schritt 2: mit easyVerein abgleichen.",
+            text="Schritt 1: NaMi-Mitglieder laden. Schritt 2: mit easyVerein abgleichen.",
             style="Subtitle.TLabel",
         ).pack(anchor="w", pady=(2, 0))
 
-        verbindungen = ttk.Frame(hauptbereich, style="App.TFrame")
-        verbindungen.pack(fill="x", pady=(0, 10))
-        verbindungen.columnconfigure(0, weight=3)
-        verbindungen.columnconfigure(1, weight=2)
-
-        anmeldung = ttk.LabelFrame(
-            verbindungen, text="1 · NaMi (erforderlich)",
-            style="Primary.Card.TLabelframe", padding=(12, 8)
+        aktionen = ttk.LabelFrame(
+            hauptbereich, text="NaMi und easyVerein",
+            style="Card.TLabelframe", padding=(12, 8)
         )
-        anmeldung.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        aktionen.pack(fill="x", pady=(0, 10))
+        self.laden = ttk.Button(
+            aktionen, text="Mitglieder laden", command=self.starten, style="Accent.TButton"
+        )
+        self.laden.grid(row=0, column=0, sticky="w", padx=(0, 12))
+        self.einstellungen_fenster = tk.Toplevel(self)
+        self.einstellungen_fenster.title("Einstellungen")
+        self.einstellungen_fenster.withdraw()
+        self.einstellungen_fenster.transient(self)
+        self.einstellungen_fenster.protocol("WM_DELETE_WINDOW", self.einstellungen_schliessen)
+        einstellungen_rahmen = ttk.Frame(self.einstellungen_fenster, padding=16)
+        einstellungen_rahmen.pack(fill="both", expand=True)
+        einstellungen_rahmen.columnconfigure(1, weight=1)
+        ttk.Label(einstellungen_rahmen, text="NaMi-Zugang").grid(row=0, column=0, sticky="w")
         self.zugangsdaten_button = ttk.Button(
-            anmeldung, text="Zugangsdaten speichern / ersetzen",
+            einstellungen_rahmen, text="Zugangsdaten speichern / ersetzen",
             command=self.zugangsdaten_eingeben,
         )
-        self.zugangsdaten_button.grid(row=0, column=0, sticky="w", padx=(0, 8))
-        self.laden = ttk.Button(
-            anmeldung, text="Mitglieder laden", command=self.starten, style="Accent.TButton"
-        )
-        self.laden.grid(row=0, column=1, sticky="w")
+        self.zugangsdaten_button.grid(row=0, column=1, sticky="ew", padx=(12, 0))
         self.zugangsdaten_status = tk.StringVar()
         self.zugangsdaten_status_label = ttk.Label(
-            anmeldung, textvariable=self.zugangsdaten_status, style="Status.Neutral.TLabel"
+            einstellungen_rahmen, textvariable=self.zugangsdaten_status, style="Status.Neutral.TLabel"
         )
         self.zugangsdaten_status_label.grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(8, 0)
+            row=1, column=0, columnspan=2, sticky="w", pady=(4, 12)
         )
         try:
             nami_gespeichert = bool(zugangsdaten_laden())
@@ -112,23 +153,20 @@ class Anwendung(tk.Tk):
                 else "Keine NaMi-Zugangsdaten gespeichert."
             )
 
-        easy = ttk.LabelFrame(
-            verbindungen, text="2 · easyVerein (optional)", style="Card.TLabelframe", padding=(12, 8)
-        )
-        easy.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        self.schluessel_button = ttk.Button(easy, text="API-Schlüssel speichern / ersetzen",
+        ttk.Label(einstellungen_rahmen, text="easyVerein-Zugang").grid(row=2, column=0, sticky="w")
+        self.schluessel_button = ttk.Button(einstellungen_rahmen, text="API-Schlüssel speichern / ersetzen",
                                             command=self.schluessel_eingeben)
-        self.schluessel_button.grid(row=0, column=0, sticky="w", padx=(0, 8))
-        self.abgleich_button = ttk.Button(easy, text="Mit easyVerein abgleichen",
+        self.schluessel_button.grid(row=2, column=1, sticky="ew", padx=(12, 0))
+        self.abgleich_button = ttk.Button(aktionen, text="Mit easyVerein abgleichen",
                                           command=self.abgleichen, state="disabled",
                                           style="Accent.TButton")
         self.abgleich_button.grid(row=0, column=1, sticky="w")
         self.schluessel_status = tk.StringVar()
         self.schluessel_status_label = ttk.Label(
-            easy, textvariable=self.schluessel_status, style="Status.Neutral.TLabel"
+            einstellungen_rahmen, textvariable=self.schluessel_status, style="Status.Neutral.TLabel"
         )
         self.schluessel_status_label.grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(8, 0)
+            row=3, column=0, columnspan=2, sticky="w", pady=(4, 12)
         )
         try:
             gespeichert = bool(schluessel_laden())
@@ -138,6 +176,45 @@ class Anwendung(tk.Tk):
         else:
             self.schluessel_status.set("Schlüssel gespeichert; Gültigkeit nicht geprüft." if gespeichert
                                        else "Kein API-Schlüssel gespeichert.")
+
+        ttk.Label(
+            einstellungen_rahmen, text="Zugangsdaten werden jeweils sofort sicher gespeichert.",
+            wraplength=480,
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 12))
+        ttk.Label(einstellungen_rahmen, text="Mitgliedsnummernfeld").grid(row=5, column=0, sticky="w")
+        self.feldname_eingabe = tk.StringVar()
+        ttk.Entry(einstellungen_rahmen, textvariable=self.feldname_eingabe).grid(
+            row=5, column=1, sticky="ew", padx=(12, 0)
+        )
+        ttk.Label(
+            einstellungen_rahmen, text="NaMi-Stufen → easyVerein-Mitgliedergruppen (optional)"
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(16, 4))
+        self.gruppen_button = ttk.Button(
+            einstellungen_rahmen, text="Gruppen aus easyVerein laden", command=self.gruppen_abrufen
+        )
+        self.gruppen_button.grid(row=7, column=0, columnspan=2, sticky="w")
+        self.gruppen_status = tk.StringVar()
+        ttk.Label(einstellungen_rahmen, textvariable=self.gruppen_status, wraplength=480).grid(
+            row=8, column=0, columnspan=2, sticky="w", pady=(4, 8)
+        )
+        self.gruppen_auswahl = {}
+        self.gruppen_optionen = {}
+        for zeile, stufe in enumerate(STUFEN, start=9):
+            ttk.Label(einstellungen_rahmen, text=stufe).grid(row=zeile, column=0, sticky="w")
+            auswahl = ttk.Combobox(einstellungen_rahmen, state="readonly", width=36)
+            auswahl.grid(row=zeile, column=1, sticky="ew", padx=(12, 0), pady=2)
+            self.gruppen_auswahl[stufe] = auswahl
+        ttk.Label(
+            einstellungen_rahmen,
+            text="Feldname und Zuordnungen werden erst mit dem Button unten gespeichert. "
+                 "Die Zuordnungen werden noch nicht für einen Gruppenabgleich verwendet.",
+            wraplength=480,
+        ).grid(row=13, column=0, columnspan=2, sticky="w", pady=(8, 8))
+        self.einstellungen_speichern_button = ttk.Button(
+            einstellungen_rahmen, text="Feldname und Zuordnungen speichern",
+            command=self.einstellungen_anwenden
+        )
+        self.einstellungen_speichern_button.grid(row=14, column=1, sticky="e")
 
         filterrahmen = ttk.LabelFrame(
             hauptbereich, text="Mitglieder filtern", style="Card.TLabelframe", padding=(12, 8)
@@ -207,12 +284,17 @@ class Anwendung(tk.Tk):
         ttk.Label(
             listenbereich, textvariable=self.liste_meldung, style="Subtitle.TLabel"
         ).pack(anchor="w", pady=(0, 4))
-        ttk.Label(
+        self.listen_hinweis = ttk.Label(
             listenbereich,
             text="NaMi-Spalten zeigen abgerufene Mitgliedsdaten. easyVerein-Status zeigt nur "
-                 "den Abgleich über „DPSG Mitglieds-Nr.“ – keine easyVerein-Personendaten.",
+                 "den Abgleich über das eingestellte Mitgliedsnummernfeld – keine easyVerein-Personendaten.",
             style="Subtitle.TLabel", wraplength=900,
-        ).pack(anchor="w", pady=(0, 6))
+        )
+        self.listen_hinweis.pack(anchor="w", pady=(0, 6))
+        listenbereich.bind(
+            "<Configure>",
+            lambda event: self.listen_hinweis.configure(wraplength=max(1, event.width)),
+        )
         self.notebook = ttk.Notebook(listenbereich)
         self.notebook.pack(fill="both", expand=True)
         mitglieder_tab = ttk.Frame(self.notebook)
@@ -237,14 +319,20 @@ class Anwendung(tk.Tk):
         self.tabelle.bind("<Control-C>", self.zelle_kopieren)
         self.tabelle.bind("<<TreeviewSelect>>", self.auswahl_aktualisieren)
         self.tabelle.bind("<Button-3>", self.kontextmenue_zeigen)
+        schrift = tkfont.Font(root=self, font=self.style.lookup("Treeview.Heading", "font"))
+        self._tabellen_mindestbreiten = {}
+        self._tabellen_standardbreiten = {}
         for spalte, titel in self.spalten_titel.items():
             self.tabelle.heading(
                 spalte, text=titel, command=lambda key=spalte: self.tabelle_sortieren(key)
             )
-            self.tabelle.column(spalte, width=120, minwidth=80, stretch=True)
-        self.tabelle.column("nummer", width=105)
-        self.tabelle.column("easyverein", width=260, minwidth=220)
+            mindestbreite = max(60, schrift.measure(titel) + 14)
+            breite = max(mindestbreite, 200) if spalte == "easyverein" else mindestbreite
+            self._tabellen_mindestbreiten[spalte] = mindestbreite
+            self._tabellen_standardbreiten[spalte] = breite
+            self.tabelle.column(spalte, width=breite, minwidth=mindestbreite, stretch=True)
         self.tabelle.grid(row=0, column=0, sticky="nsew")
+        self.tabelle.bind("<Configure>", lambda _event: self._tabellenbreiten_einpassen())
         tabelle_y = ttk.Scrollbar(tabellenrahmen, orient="vertical", command=self.tabelle.yview)
         tabelle_x = ttk.Scrollbar(tabellenrahmen, orient="horizontal", command=self.tabelle.xview)
         self.tabelle.configure(yscrollcommand=tabelle_y.set, xscrollcommand=tabelle_x.set)
@@ -327,7 +415,7 @@ class Anwendung(tk.Tk):
         easy_details.pack(fill="x", pady=(0, 8))
         ttk.Label(
             easy_details,
-            text="Zeigt nur den Abgleich anhand des Felds „DPSG Mitglieds-Nr.“. "
+            text="Zeigt nur den Abgleich anhand des eingestellten Mitgliedsnummernfelds. "
                  "Es werden keine easyVerein-Personendaten angezeigt.",
             style="Subtitle.TLabel", wraplength=290, justify="left",
         ).pack(anchor="w", pady=(0, 6))
@@ -337,17 +425,174 @@ class Anwendung(tk.Tk):
         self._details_leeren()
 
         fuss = ttk.Frame(hauptbereich, style="App.TFrame")
-        fuss.pack(fill="x")
-        self.meldung = tk.StringVar(value="Bitte NaMi-Zugangsdaten speichern und Mitglieder laden.")
+        fuss.pack(side="bottom", fill="x", before=inhalt)
+        self.meldung = tk.StringVar(value=(
+            "NaMi-Zugangsdaten gespeichert. Laden Sie die Mitglieder."
+            if nami_gespeichert
+            else "Bitte NaMi-Zugangsdaten in den Einstellungen speichern und Mitglieder laden."
+        ))
         self.meldung_label = ttk.Label(fuss, textvariable=self.meldung, style="Status.Neutral.TLabel")
         self.meldung_label.pack(side="left", anchor="w", fill="x", expand=True)
         self.progressbar = ttk.Progressbar(fuss, mode="indeterminate", length=180)
         self.progressbar.pack(side="right", padx=(12, 0))
         self.progressbar.stop()
         self.protocol("WM_DELETE_WINDOW", self.schliessen)
-        (self.laden if nami_gespeichert else self.zugangsdaten_button).focus_set()
+        (self.laden if nami_gespeichert else self.einstellungen_button).focus_set()
         self.after(100, self.ergebnis_pruefen)
         self.after(100, self.easy_ergebnis_pruefen)
+
+    def einstellungen_oeffnen(self):
+        if self.einstellungen_fenster.state() != "withdrawn":
+            self.einstellungen_fenster.lift()
+            return
+        self.feldname_eingabe.set(self.einstellungen.feldname)
+        self._gruppen_anzeigen([], self.einstellungen.gruppen, geladen=False)
+        self.gruppen_status.set(
+            "Zum Zuordnen zuerst die verfügbaren Gruppen aus easyVerein laden."
+        )
+        self.einstellungen_fenster.deiconify()
+        self.einstellungen_fenster.lift()
+
+    def _gruppen_anzeigen(self, gruppen, zuordnungen, *, geladen):
+        verfuegbar = {gruppe.id: gruppe for gruppe in gruppen}
+        alle = dict(verfuegbar)
+        alle.update({gruppe.id: gruppe for gruppe in zuordnungen.values()
+                     if gruppe.id not in alle})
+        optionen = {"Keine Zuordnung": None}
+        for gruppe in sorted(alle.values(), key=lambda g: (g.name.casefold(), g.id)):
+            suffix = " – nicht verfügbar" if geladen and gruppe.id not in verfuegbar else ""
+            optionen[f"{gruppe.name} (ID {gruppe.id}){suffix}"] = gruppe
+        self.gruppen_optionen = optionen
+        for stufe, auswahl in self.gruppen_auswahl.items():
+            auswahl["values"] = list(optionen)
+            id_ = zuordnungen[stufe].id if stufe in zuordnungen else None
+            auswahl.set(next(
+                name for name, gruppe in optionen.items()
+                if (gruppe.id if gruppe else None) == id_
+            ))
+
+    def _ausgewaehlte_gruppen(self) -> dict[str, Gruppe]:
+        ausgewaehlt = {}
+        for stufe, auswahl in self.gruppen_auswahl.items():
+            gruppe = self.gruppen_optionen[auswahl.get()]
+            if gruppe is not None:
+                ausgewaehlt[stufe] = gruppe
+        return ausgewaehlt
+
+    def einstellungen_schliessen(self):
+        if self.laeuft:
+            messagebox.showinfo(
+                "Bitte warten", "Der laufende Abruf wird noch abgeschlossen.",
+                parent=self.einstellungen_fenster,
+            )
+            return False
+        geaendert = (
+            self.feldname_eingabe.get() != self.einstellungen.feldname
+            or self._ausgewaehlte_gruppen() != self.einstellungen.gruppen
+        )
+        if geaendert:
+            entscheidung = UngespeicherteEinstellungenDialog(
+                self.einstellungen_fenster, title="Ungespeicherte Einstellungen"
+            ).result
+            if entscheidung is None:
+                return False
+            if entscheidung:
+                return self.einstellungen_anwenden()
+        self.einstellungen_fenster.withdraw()
+        return True
+
+    def einstellungen_anwenden(self):
+        feldname = self.feldname_eingabe.get().strip()
+        if not feldname:
+            messagebox.showwarning(
+                "Einstellungen", "Der Name des Mitgliedsnummernfelds darf nicht leer sein.",
+                parent=self.einstellungen_fenster,
+            )
+            return False
+        neue = Einstellungen(feldname, self._ausgewaehlte_gruppen())
+        try:
+            einstellungen_speichern(neue)
+        except (OSError, ValueError) as fehler:
+            messagebox.showerror(
+                "Einstellungen", f"Die Einstellungen konnten nicht gespeichert werden ({type(fehler).__name__}).",
+                parent=self.einstellungen_fenster,
+            )
+            return False
+        feld_geaendert = neue.feldname != self.einstellungen.feldname
+        self.einstellungen = neue
+        if feld_geaendert:
+            self.easy_status = {}
+            self.easy_unzugeordnet = ()
+            self.easy_abgeglichen = False
+            self.nur_abweichungen.set(False)
+            self._unzugeordnete_anzeigen()
+            self.zusammenfassung_aktualisieren()
+            self.anzeigen()
+        self.meldung.set("Einstellungen gespeichert." + (
+            " Bitte den easyVerein-Abgleich erneut ausführen." if feld_geaendert else ""
+        ))
+        self.meldung_label.configure(style="Status.Neutral.TLabel")
+        self.einstellungen_fenster.withdraw()
+        return True
+
+    def _einstellungen_bedienbar(self, bedienbar):
+        zustand = "normal" if bedienbar else "disabled"
+        for button in (self.einstellungen_button, self.zugangsdaten_button, self.schluessel_button,
+                       self.gruppen_button, self.einstellungen_speichern_button):
+            button.configure(state=zustand)
+
+    def gruppen_abrufen(self):
+        try:
+            schluessel = schluessel_laden()
+        except Exception as fehler:
+            messagebox.showerror(
+                "easyVerein", f"Der gespeicherte Schlüssel konnte nicht gelesen werden ({type(fehler).__name__}).",
+                parent=self.einstellungen_fenster,
+            )
+            return
+        if not schluessel:
+            messagebox.showwarning(
+                "easyVerein", "Bitte zuerst einen API-Schlüssel speichern.",
+                parent=self.einstellungen_fenster,
+            )
+            return
+        self.laeuft = True
+        self.laden.configure(state="disabled")
+        self.abgleich_button.configure(state="disabled")
+        self._einstellungen_bedienbar(False)
+        self.gruppen_status.set("easyVerein-Gruppen werden geladen …")
+        threading.Thread(target=self.gruppen_im_hintergrund, args=(schluessel,), daemon=True).start()
+        self.after(100, self.gruppen_ergebnis_pruefen)
+
+    def gruppen_im_hintergrund(self, schluessel):
+        try:
+            self.gruppen_ergebnisse.put((gruppen_laden(schluessel), None))
+        except EasyVereinFehler as fehler:
+            self.gruppen_ergebnisse.put((None, str(fehler)))
+        except HTTPError as fehler:
+            status = fehler.response.status_code if fehler.response is not None else "unbekannt"
+            self.gruppen_ergebnisse.put((None, f"easyVerein-HTTP-Fehler: {status}."))
+        except Exception as fehler:
+            self.gruppen_ergebnisse.put((None, f"Gruppenabruf fehlgeschlagen ({type(fehler).__name__})."))
+
+    def gruppen_ergebnis_pruefen(self):
+        try:
+            gruppen, fehler = self.gruppen_ergebnisse.get_nowait()
+        except queue.Empty:
+            self.after(100, self.gruppen_ergebnis_pruefen)
+            return
+        self.laeuft = False
+        self.laden.configure(state="normal")
+        self.abgleich_button.configure(state="normal" if self.mitglieder else "disabled")
+        self._einstellungen_bedienbar(True)
+        if fehler:
+            self.gruppen_status.set("Gruppen konnten nicht geladen werden; bisherige Zuordnungen bleiben erhalten.")
+            messagebox.showerror("easyVerein", fehler, parent=self.einstellungen_fenster)
+            return
+        self._gruppen_anzeigen(gruppen, self._ausgewaehlte_gruppen(), geladen=True)
+        self.gruppen_status.set(
+            f"{len(gruppen)} Gruppen geladen. Nicht verfügbare Zuordnungen bitte prüfen."
+        )
 
     def _filterfeld_erstellen(self, rahmen, bezeichnung, spalte):
         sichtbare_namen = {
@@ -421,8 +666,6 @@ class Anwendung(tk.Tk):
                              relief="solid", borderwidth=1)
         self.style.configure("Card.TLabelframe.Label", background="#FFFFFF", foreground="#172B4D",
                              font=("Segoe UI", 10, "bold"))
-        self.style.configure("Primary.Card.TLabelframe", bordercolor="#1769AA", borderwidth=2)
-        self.style.configure("Primary.Card.TLabelframe.Label", foreground="#1769AA")
         self.style.configure("CardBody.TFrame", background="#FFFFFF")
         self.style.configure(
             "TButton", padding=(10, 6), font=("Segoe UI", 9),
@@ -495,6 +738,32 @@ class Anwendung(tk.Tk):
             tabelle.tag_configure(status.value, foreground=farbe)
         tabelle.tag_configure(EasyVereinStatus.NOCH_NICHT_GEPRUEFT.value, foreground="#667085")
         tabelle.tag_configure(EasyVereinStatus.NICHT_ABGEGLICHEN_INAKTIV.value, foreground="#667085")
+
+    def _tabellenbreiten_einpassen(self):
+        verfuegbar = max(1, self.tabelle.winfo_width() - 16)
+        if verfuegbar <= 1:
+            return
+        mindestgesamt = sum(self._tabellen_mindestbreiten.values())
+        standardgesamt = sum(self._tabellen_standardbreiten.values())
+        if verfuegbar >= standardgesamt:
+            breite = dict(self._tabellen_standardbreiten)
+        elif verfuegbar >= mindestgesamt:
+            breite = dict(self._tabellen_mindestbreiten)
+            rest = verfuegbar - mindestgesamt
+            zusaetzlich = {
+                spalte: self._tabellen_standardbreiten[spalte]
+                - self._tabellen_mindestbreiten[spalte]
+                for spalte in self.spalten_titel
+            }
+            insgesamt_zusaetzlich = sum(zusaetzlich.values())
+            for spalte, zuwachs in zusaetzlich.items():
+                anteil = rest * zuwachs / insgesamt_zusaetzlich if insgesamt_zusaetzlich else 0
+                breite[spalte] += round(anteil)
+        else:
+            breite = dict(self._tabellen_mindestbreiten)
+
+        for spalte, spaltenbreite in breite.items():
+            self.tabelle.column(spalte, width=spaltenbreite)
 
     def _details_leeren(self):
         for variable in self.detail_werte.values():
@@ -662,13 +931,17 @@ class Anwendung(tk.Tk):
         self._zwischenablage_befuellen("\t".join(werte), "Zeile in die Zwischenablage kopiert.")
 
     def zugangsdaten_eingeben(self):
-        nummer = simpledialog.askstring("NaMi-Anmeldung", "Mitgliedsnummer eingeben:", parent=self)
+        nummer = simpledialog.askstring(
+            "NaMi-Anmeldung", "Mitgliedsnummer eingeben:", parent=self.einstellungen_fenster
+        )
         if nummer is None:
             return
         if not nummer.strip():
             messagebox.showwarning("NaMi-Anmeldung", "Die Mitgliedsnummer darf nicht leer sein.")
             return
-        passwort = simpledialog.askstring("NaMi-Anmeldung", "Passwort eingeben:", show="*", parent=self)
+        passwort = simpledialog.askstring(
+            "NaMi-Anmeldung", "Passwort eingeben:", show="*", parent=self.einstellungen_fenster
+        )
         if passwort is None:
             return
         if not passwort:
@@ -716,9 +989,8 @@ class Anwendung(tk.Tk):
         self._details_leeren()
         self.anzeigen()
         self.laden.configure(state="disabled")
-        self.zugangsdaten_button.configure(state="disabled")
+        self._einstellungen_bedienbar(False)
         self.abgleich_button.configure(state="disabled")
-        self.schluessel_button.configure(state="disabled")
         self.zugangsdaten_status.set("NaMi lädt Mitglieder …")
         self.zugangsdaten_status_label.configure(style="Status.Pending.TLabel")
         self._ladevorgang_starten("NaMi lädt Mitglieder …")
@@ -742,8 +1014,7 @@ class Anwendung(tk.Tk):
             return
         self._ladevorgang_beenden()
         self.laden.configure(state="normal")
-        self.zugangsdaten_button.configure(state="normal")
-        self.schluessel_button.configure(state="normal")
+        self._einstellungen_bedienbar(True)
         if fehler:
             self.nami_geladen = False
             self.liste_meldung.set("NaMi-Abruf fehlgeschlagen; es wurden keine Mitglieder geladen.")
@@ -782,7 +1053,7 @@ class Anwendung(tk.Tk):
 
     def schluessel_eingeben(self):
         schluessel = simpledialog.askstring("easyVerein", "API-Schlüssel eingeben:",
-                                             show="*", parent=self)
+                                             show="*", parent=self.einstellungen_fenster)
         if schluessel is None:
             return
         if not schluessel.strip():
@@ -824,9 +1095,8 @@ class Anwendung(tk.Tk):
         self.zusammenfassung_aktualisieren()
         self.anzeigen()
         self.laden.configure(state="disabled")
-        self.zugangsdaten_button.configure(state="disabled")
+        self._einstellungen_bedienbar(False)
         self.abgleich_button.configure(state="disabled")
-        self.schluessel_button.configure(state="disabled")
         self.schluessel_status.set("easyVerein-Abgleich läuft …")
         self.schluessel_status_label.configure(style="Status.Pending.TLabel")
         self._ladevorgang_starten("easyVerein-Abgleich läuft …")
@@ -834,7 +1104,9 @@ class Anwendung(tk.Tk):
 
     def easy_im_hintergrund(self, schluessel):
         try:
-            self.easy_ergebnisse.put((mitgliedsnummern_laden(schluessel), None, None))
+            self.easy_ergebnisse.put((
+                mitgliedsnummern_laden(schluessel, feldname=self.einstellungen.feldname), None, None
+            ))
         except EasyVereinFehler as fehler:
             self.easy_ergebnisse.put((None, str(fehler), None))
         except HTTPError as fehler:
@@ -854,8 +1126,7 @@ class Anwendung(tk.Tk):
             return
         self._ladevorgang_beenden()
         self.laden.configure(state="normal")
-        self.zugangsdaten_button.configure(state="normal")
-        self.schluessel_button.configure(state="normal")
+        self._einstellungen_bedienbar(True)
         self.abgleich_button.configure(state="normal" if self.mitglieder else "disabled")
         if fehler:
             self.easy_abgeglichen = False
@@ -977,11 +1248,22 @@ class Anwendung(tk.Tk):
 
     def schliessen(self):
         if self.laeuft:
-            messagebox.showinfo("Bitte warten", "Der NaMi-Abruf wird noch abgeschlossen.")
+            messagebox.showinfo("Bitte warten", "Der laufende Abruf wird noch abgeschlossen.")
+            return
+        if (self.einstellungen_fenster.state() != "withdrawn"
+                and not self.einstellungen_schliessen()):
             return
         self.progressbar.stop()
         self.destroy()
 
 
 if __name__ == "__main__":
-    Anwendung().mainloop()
+    try:
+        einstellungen = einstellungen_laden()
+    except (OSError, ValueError) as fehler:
+        messagebox.showerror(
+            "Einstellungen", f"Die Einstellungen konnten nicht geladen werden ({type(fehler).__name__}). "
+            "Bitte die lokale Einstellungsdatei prüfen."
+        )
+    else:
+        Anwendung(einstellungen).mainloop()
