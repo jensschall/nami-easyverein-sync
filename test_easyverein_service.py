@@ -3,8 +3,9 @@ from datetime import date
 from unittest.mock import MagicMock, patch
 
 from easyverein_service import (
-    EasyVereinFehler, EasyVereinStatus, FeldzuordnungOhneMitglied,
-    _referenz_id, _vergleichsdaten, gruppen_laden, mitgliedsnummern_laden, schluessel_speichern,
+    AnlageDaten, AnlageFehler, EasyVereinFehler, EasyVereinStatus, FeldzuordnungOhneMitglied,
+    _referenz_id, _vergleichsdaten, gruppen_laden, mitglied_anlegen, mitgliedsnummern_laden,
+    schluessel_speichern,
 )
 from einstellungen import Gruppe
 
@@ -27,6 +28,172 @@ def mitglied(id_, eintritt="2020-01-01", austritt=None, antrag=False):
 def zuordnung(id_, nummer, feld=7):
     return {"id": id_, "value": nummer, "user_object": f"{BASE}/member/{id_}",
             "custom_field": f"{BASE}/custom-field/{feld}"}
+
+
+def anlage_daten(**aenderungen):
+    daten = dict(
+        nummer="00123", nami_vorname="Anna", nami_nachname="Muster",
+        vorname="Anna", nachname="Muster", anmeldename="anna-muster",
+        geburtsdatum=date(2012, 4, 3), eintrittsdatum=date(2020, 1, 2),
+        strasse="Musterweg 1", plz="01234", ort="Musterort", gruppen_ids=(4,),
+    )
+    daten.update(aenderungen)
+    return AnlageDaten(**daten)
+
+
+def anlage_session(*, kontakte=None, zuordnungen=None):
+    session = MagicMock()
+    session.get.side_effect = [
+        seite([{"id": 7, "name": "DPSG Mitglieds-Nr.", "kind": "e"}]),
+        seite([{"id": 2}]),
+        seite(zuordnungen if zuordnungen is not None else []),
+        seite(kontakte if kontakte is not None else [
+            {"id": 3, "first_name": "Andere", "family_name": "Person"}]),
+        seite([{"id": 4}]),
+    ]
+    def erstellt(daten):
+        antwort = MagicMock(status_code=201)
+        antwort.json.return_value = daten
+        return antwort
+    session.post.side_effect = [
+        erstellt({"id": 11}), erstellt({"id": 22}),
+        erstellt([{"status": 201, "data": {"success": True}}]), erstellt({"id": 33}),
+    ]
+    return session
+
+
+class AnlageTests(unittest.TestCase):
+    def ausfuehren(self, session, daten=None):
+        with patch("easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            return mitglied_anlegen("test-token", daten or anlage_daten())
+
+    def test_anlage_schreibt_kontakt_mitglied_nummer_und_gruppe(self):
+        session = anlage_session()
+        self.ausfuehren(session)
+        aufrufe = session.post.call_args_list
+        self.assertEqual([aufruf.args[0].removeprefix(BASE + "/") for aufruf in aufrufe], [
+            "contact-details", "member", "member-custom-field-assignment/bulk-create",
+            "member-group-assignment",
+        ])
+        self.assertEqual(aufrufe[0].kwargs["json"]["zip"], "01234")
+        self.assertEqual(aufrufe[1].kwargs["json"]["contact_details"], 11)
+        self.assertEqual(aufrufe[1].kwargs["json"]["email_or_user_name"], "anna-muster")
+        self.assertEqual(aufrufe[2].kwargs["json"]["entries"], [
+            {"user_object": 22, "custom_field": 7, "value": "00123"}])
+        self.assertEqual(aufrufe[3].kwargs["json"], {"user_object": 22, "member_group": 4})
+        self.assertTrue(all(aufruf.kwargs["allow_redirects"] is False for aufruf in aufrufe))
+
+    def test_anlage_meldet_pruefung_und_schreibschritte(self):
+        session = anlage_session()
+        fortschritt = []
+        with patch("easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            mitglied_anlegen("test-token", anlage_daten(), fortschritt=fortschritt.append)
+        self.assertIn("Dubletten", fortschritt[0])
+        self.assertIn("Kontakt", fortschritt[1])
+        self.assertIn("Mitglied", fortschritt[2])
+        self.assertIn("DPSG-Nummer", fortschritt[3])
+        self.assertIn("Gruppe", fortschritt[4])
+
+    def test_bereits_vorhandene_nummer_sperrt_auch_ohne_aktiven_status(self):
+        session = anlage_session(zuordnungen=[zuordnung(2, "00123")])
+        with self.assertRaisesRegex(AnlageFehler, "bereits"):
+            self.ausfuehren(session, anlage_daten(nummer=" 00123 "))
+        session.post.assert_not_called()
+
+    def test_gleicher_name_oder_unlesbarer_kontakt_sperrt(self):
+        faelle = (
+            [{"id": 3, "first_name": "  ANNA ", "family_name": "muster"}],
+            [{"id": 3, "first_name": None, "family_name": "Muster"}],
+            [{"id": 3, "first_name": "", "family_name": "Muster"}],
+        )
+        for kontakte in faelle:
+            with self.subTest(kontakte=kontakte):
+                session = anlage_session(kontakte=kontakte)
+                with self.assertRaises(AnlageFehler):
+                    self.ausfuehren(session)
+                session.post.assert_not_called()
+
+    def test_urspruenglicher_name_bleibt_auch_nach_bearbeitung_geschuetzt(self):
+        session = anlage_session(kontakte=[
+            {"id": 3, "first_name": "Anna", "family_name": "Muster"}])
+        with self.assertRaisesRegex(AnlageFehler, "Kontakt"):
+            self.ausfuehren(session, anlage_daten(vorname="Anne"))
+        session.post.assert_not_called()
+
+    def test_unlesbare_feldzuordnung_blockiert_schreiben(self):
+        session = anlage_session(zuordnungen=[{
+            "id": 1, "value": "andere", "user_object": None,
+            "custom_field": f"{BASE}/custom-field/7",
+        }])
+        with self.assertRaisesRegex(AnlageFehler, "kein lesbares Mitglied"):
+            self.ausfuehren(session)
+        session.post.assert_not_called()
+
+    def test_timeout_nach_kontakt_meldet_teilanlage_ohne_wiederholung(self):
+        import requests
+        session = anlage_session()
+        erster_aufruf = list(session.post.side_effect)[0]
+        session.post.side_effect = [erster_aufruf, requests.Timeout()]
+        with self.assertRaises(AnlageFehler) as fehler:
+            self.ausfuehren(session)
+        self.assertTrue(fehler.exception.schreibversuch)
+        self.assertIn("Bestätigte Schritte: Kontakt (ID 11)", str(fehler.exception))
+        self.assertEqual(session.post.call_count, 2)
+
+    def test_bulk_teilfehler_stoppt_vor_gruppenzuordnung(self):
+        session = anlage_session()
+        antworten = list(session.post.side_effect)
+        antworten[2].json.return_value = [{"status": 400, "data": {}}]
+        session.post.side_effect = antworten
+        with self.assertRaises(AnlageFehler) as fehler:
+            self.ausfuehren(session)
+        self.assertTrue(fehler.exception.schreibversuch)
+        self.assertIn("Kontakt (ID 11), Mitglied (ID 22)", str(fehler.exception))
+        self.assertEqual(session.post.call_count, 3)
+
+    def test_fehlende_gruppe_oder_leserecht_sperrt_vor_dem_schreiben(self):
+        import requests
+        for zugriff in ("gruppe", "rechte"):
+            with self.subTest(zugriff=zugriff):
+                session = anlage_session()
+                antworten = list(session.get.side_effect)
+                if zugriff == "gruppe":
+                    antworten[-1] = seite([])
+                else:
+                    antworten[0].raise_for_status.side_effect = requests.HTTPError("403")
+                session.get.side_effect = antworten
+                with self.assertRaises(AnlageFehler) as fehler:
+                    self.ausfuehren(session)
+                self.assertFalse(fehler.exception.schreibversuch)
+                session.post.assert_not_called()
+
+    def test_schreibberechtigungsfehler_zeigt_schritt_und_http_status(self):
+        session = anlage_session()
+        antworten = list(session.post.side_effect)
+        antworten[1].status_code = 403
+        session.post.side_effect = antworten
+        with self.assertRaises(AnlageFehler) as fehler:
+            self.ausfuehren(session)
+        self.assertIn("HTTP 403", str(fehler.exception))
+        self.assertIn("Schreibrechte", str(fehler.exception))
+        self.assertIn("Kontakt (ID 11)", str(fehler.exception))
+        self.assertEqual(session.post.call_count, 2)
+
+    def test_fehlender_anmeldename_verhindert_schon_vorpruefung(self):
+        session = anlage_session()
+        with self.assertRaises(AnlageFehler):
+            self.ausfuehren(session, anlage_daten(anmeldename=" "))
+        session.get.assert_not_called()
+        session.post.assert_not_called()
+
+    def test_zu_lange_kontaktfelder_werden_vor_dem_schreiben_abgelehnt(self):
+        session = anlage_session()
+        with self.assertRaisesRegex(AnlageFehler, "Postleitzahl"):
+            self.ausfuehren(session, anlage_daten(plz="1" * 21))
+        session.get.assert_not_called()
+        session.post.assert_not_called()
 
 
 class EasyVereinTests(unittest.TestCase):

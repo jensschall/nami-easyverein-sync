@@ -46,27 +46,32 @@ eingerichteten `.venv`.
 - `app.py` koordiniert die Oberfläche und ruft die beiden getrennten
   Dienstmodule auf. Netzwerkabrufe laufen in Hintergrund-Threads; Ergebnisse
   werden über Queues an den Tkinter-Hauptthread zurückgegeben. Tkinter-Widgets
-  dürfen nicht direkt aus Hintergrund-Threads verändert werden.
+  dürfen nicht direkt aus Hintergrund-Threads verändert werden. Der Anlagedialog
+  bleibt bei Vorprüfungsfehlern geöffnet; nach einem unklaren Schreibversuch
+  lässt er keine erneute Übertragung zu.
 - `nami_service.py` nutzt PyNaMi. Der Abruf verarbeitet Seiten und lädt
   zusätzliche Angaben wie Beitragsart und aktive Tätigkeiten. Eine
   Fortschrittsmeldung enthält nur die Anzahl vollständig verarbeiteter
   Mitglieder und die Gesamtzahl. Der Dienst kann über einen optionalen Callback
   aggregierte Anfrageanzahlen und -zeiten bereitstellen; die Oberfläche zeigt
   diese Messung nicht an. Aufgetretene Fehler bleiben Fehler.
-- `easyverein_service.py` fragt die easyVerein-API lesend ab. Antworten und
+- `easyverein_service.py` fragt die easyVerein-API ab. Antworten und
   Folgeseiten-Links werden geprüft; unerwartete Daten führen zu einem
   `EasyVereinFehler`. Persönliche Vergleichsdaten werden nur für eindeutig
   zugeordnete aktive NaMi-Mitglieder angefordert.
 - `vergleich.py` unterscheidet bekannte leere Werte von nicht verfügbaren
   Angaben und berechnet Feld- und Gesamtstatus unabhängig von der Oberfläche.
-- Es gibt keinen Schreib- oder Synchronisationslauf zwischen den Systemen.
-  Das Programm liest Mitgliedsdaten und vergleicht ausgewählte Felder.
+- Der Vergleich ist lesend. Die gesonderte Einzelanlage schreibt erst nach
+  Bestätigung in easyVerein; NaMi bleibt unverändert. Die Anlage prüft
+  Dubletten unmittelbar vor dem Schreiben und behandelt die API-Schritte
+  nicht als atomare Transaktion. Bei Teilfehlern sind keine automatischen
+  Wiederholungen oder Löschungen zulässig.
 - Zugangsdaten liegen im Windows-Anmeldeinformationsspeicher. Eine `.env`-Datei
   oder weitere Umgebungsvariablen sind für den Betrieb nicht erforderlich.
 - Feldname und optionale Gruppenzuordnungen stehen ohne Zugangsdaten in der
   Git-ignorierten `einstellungen.json` im Projektverzeichnis. Pro Stufe werden
   Gruppen-ID und -Name gespeichert; die Zuordnungen dienen dem lesenden
-  Stufenvergleich. Fehlt die Datei, gelten Standardwerte; beschädigte oder
+  Stufenvergleich und als Anlagevorschlag. Fehlt die Datei, gelten Standardwerte; beschädigte oder
   ungültige Einstellungen werden als Fehler gemeldet.
 
 ## Abhängigkeiten und Konfiguration

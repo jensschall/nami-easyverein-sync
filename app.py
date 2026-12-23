@@ -2,7 +2,7 @@ import queue
 import threading
 import tkinter as tk
 from collections import Counter
-from datetime import date
+from datetime import date, datetime
 from tkinter import messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 
@@ -10,8 +10,8 @@ from marshmallow import ValidationError
 from requests import HTTPError
 
 from easyverein_service import (
-    EasyVereinStatus, EasyVereinFehler, gruppen_laden, mitgliedsnummern_laden, schluessel_laden,
-    schluessel_speichern,
+    AnlageDaten, AnlageFehler, EasyVereinStatus, EasyVereinFehler, gruppen_laden,
+    mitglied_anlegen, mitgliedsnummern_laden, schluessel_laden, schluessel_speichern,
 )
 from einstellungen import (
     STUFEN, Einstellungen, Gruppe, laden as einstellungen_laden,
@@ -49,8 +49,34 @@ def validierungsdetails(meldungen, pfad=""):
     return felder
 
 
+def widget_im_canvas_sichtbar(canvas, widget):
+    canvas.update_idletasks()
+    oben = widget.winfo_rooty() - canvas.winfo_rooty()
+    unten = oben + widget.winfo_height()
+    bounds = canvas.bbox("all")
+    if not bounds:
+        return
+    if (oben < 0 or unten > canvas.winfo_height()) and bounds[3] > bounds[1]:
+        ziel = canvas.canvasy(0) + (oben - 8 if oben < 0 else unten - canvas.winfo_height() + 8)
+        canvas.yview_moveto(max(0, (ziel - bounds[1]) / (bounds[3] - bounds[1])))
+    links = widget.winfo_rootx() - canvas.winfo_rootx()
+    rechts = links + widget.winfo_width()
+    if (links < 0 or rechts > canvas.winfo_width()) and bounds[2] > bounds[0]:
+        ziel = canvas.canvasx(0) + (links - 8 if links < 0 else rechts - canvas.winfo_width() + 8)
+        canvas.xview_moveto(max(0, (ziel - bounds[0]) / (bounds[2] - bounds[0])))
+
+
+def fenstergroesse_an_bildschirm_anpassen(fenster, breite, hoehe, minbreite, minhoehe):
+    verfuegbare_breite = max(1, fenster.winfo_screenwidth() - 40)
+    verfuegbare_hoehe = max(1, fenster.winfo_screenheight() - 100)
+    fenster.geometry(f"{min(breite, verfuegbare_breite)}x{min(hoehe, verfuegbare_hoehe)}")
+    fenster.minsize(min(minbreite, verfuegbare_breite), min(minhoehe, verfuegbare_hoehe))
+
+
 class UngespeicherteEinstellungenDialog(simpledialog.Dialog):
     def body(self, master):
+        self.configure(background="#F3F6FA")
+        master.configure(background="#F3F6FA")
         ttk.Label(
             master,
             text="Feldname oder Gruppenzuordnungen wurden geändert.\n"
@@ -75,6 +101,419 @@ class UngespeicherteEinstellungenDialog(simpledialog.Dialog):
         self.cancel()
 
 
+class MitgliedAnlegenDialog(simpledialog.Dialog):
+    def __init__(self, parent, mitglied, einstellungen, schluessel):
+        self.mitglied = mitglied
+        self.einstellungen = einstellungen
+        self.schluessel = schluessel
+        self.ereignisse = queue.Queue()
+        self.laeuft = False
+        self.schreibversuch = False
+        self.weitere_gruppen_geladen = False
+        super().__init__(parent, title="Mitglied in easyVerein anlegen")
+
+    def body(self, master):
+        self.configure(background="#F3F6FA")
+        fenstergroesse_an_bildschirm_anpassen(self, 940, 700, 680, 480)
+        master.configure(background="#F3F6FA")
+        self.after_idle(lambda: master.pack_configure(fill="both", expand=True))
+        master.columnconfigure(0, weight=1)
+        master.rowconfigure(0, weight=1)
+        self.canvas = tk.Canvas(master, background="#FFFFFF", highlightthickness=0)
+        scroll_y = ttk.Scrollbar(master, orient="vertical", command=self.canvas.yview)
+        scroll_x = ttk.Scrollbar(master, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        scroll_y.grid(row=0, column=1, sticky="ns")
+        scroll_x.grid(row=1, column=0, sticky="ew")
+        inhalt = ttk.Frame(self.canvas, style="CardBody.TFrame", padding=(16, 12))
+        fenster = self.canvas.create_window((0, 0), window=inhalt, anchor="nw")
+        inhalt.bind("<Configure>", lambda _event: self.canvas.configure(
+            scrollregion=self.canvas.bbox("all")
+        ))
+        self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(
+            fenster, width=max(event.width, inhalt.winfo_reqwidth())
+        ))
+        inhalt.columnconfigure(1, weight=1, minsize=160)
+        inhalt.columnconfigure(2, weight=2, minsize=220)
+        m = self.mitglied
+
+        def anzeigen(wert, feld=None):
+            if feld and feld in m.unbekannte_felder:
+                return "(nicht lesbar)"
+            if isinstance(wert, date):
+                return wert.strftime("%d.%m.%Y")
+            return str(wert) if wert not in (None, "") else "(leer)"
+
+        ttk.Label(inhalt, text="Feld", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(inhalt, text="NaMi · nur lesen", style="FieldLabel.TLabel").grid(
+            row=0, column=1, sticky="w", padx=12
+        )
+        ttk.Label(inhalt, text="easyVerein · Vorschlag bearbeiten", style="FieldLabel.TLabel").grid(
+            row=0, column=2, sticky="w"
+        )
+        self.variablen = {}
+        self.eingaben = {}
+        self.feldfehler = {}
+        self.fehler_labels = {}
+        self.gruppen_widgets = []
+        eingaben = (
+            ("nummer", "DPSG-Nummer", m.nummer, False, None),
+            ("vorname", "Vorname *", m.vorname, True, None),
+            ("nachname", "Nachname *", m.nachname, True, None),
+            ("anmeldename", "Anmeldename *", None, True, None),
+            ("geburtsdatum", "Geburtsdatum", m.geburtsdatum, True, None),
+            ("eintrittsdatum", "Vereinsbeitritt", m.eintrittsdatum, True, "eintrittsdatum"),
+            ("strasse", "Straße und Hausnummer", m.strasse, True, "strasse"),
+            ("plz", "Postleitzahl", m.plz, True, "plz"),
+            ("ort", "Ort", m.ort, True, "ort"),
+        )
+        zeile = 1
+        for key, titel, wert, bearbeitbar, quellfeld in eingaben:
+            ttk.Label(inhalt, text=titel, style="Dialog.TLabel").grid(
+                row=zeile, column=0, sticky="nw", pady=4
+            )
+            quelle = "—" if key == "anmeldename" else anzeigen(wert, quellfeld)
+            ttk.Label(inhalt, text=quelle, style="Dialog.TLabel", wraplength=180).grid(
+                row=zeile, column=1, sticky="nw", padx=12, pady=4
+            )
+            if not bearbeitbar:
+                ttk.Label(inhalt, text=quelle, style="Dialog.TLabel").grid(
+                    row=zeile, column=2, sticky="w", pady=4
+                )
+                zeile += 1
+                continue
+            initial = "" if wert is None else (
+                wert.strftime("%d.%m.%Y") if isinstance(wert, date) else wert
+            )
+            variable = tk.StringVar(value=initial)
+            self.variablen[key] = variable
+            eingabe = ttk.Entry(inhalt, textvariable=variable)
+            self.eingaben[key] = eingabe
+            eingabe.grid(row=zeile, column=2, sticky="ew", pady=2)
+            eingabe.bind("<FocusIn>", self._fokus_sichtbar)
+            eingabe.bind("<Return>", self.ok)
+            zeile += 1
+            fehler = tk.StringVar()
+            self.feldfehler[key] = fehler
+            label = ttk.Label(inhalt, textvariable=fehler, style="DialogError.TLabel", wraplength=370)
+            label.grid(row=zeile, column=2, sticky="w")
+            label.grid_remove()
+            self.fehler_labels[key] = label
+            variable.trace_add("write", lambda *_args, name=key: self._feldfehler_loeschen(name))
+            zeile += 1
+            hinweis = {
+                "anmeldename": "Eindeutiger Anmeldename für den easyVerein-Mitgliederbereich.",
+                "geburtsdatum": "Format: TT.MM.JJJJ",
+                "eintrittsdatum": "Format: TT.MM.JJJJ. NaMi- und Vereinsbeitritt können abweichen.",
+            }.get(key)
+            if hinweis:
+                ttk.Label(inhalt, text=hinweis, style="DialogHint.TLabel", wraplength=370).grid(
+                    row=zeile, column=2, sticky="w", pady=(0, 4)
+                )
+                zeile += 1
+
+        ttk.Separator(inhalt).grid(row=zeile, column=0, columnspan=3, sticky="ew", pady=10)
+        zeile += 1
+        ttk.Label(inhalt, text="Weitere NaMi-Daten", style="FieldLabel.TLabel").grid(
+            row=zeile, column=0, columnspan=3, sticky="w"
+        )
+        zeile += 1
+        for titel, wert, feld in (
+            ("Beitragsart", m.beitragsart, None), ("NaMi-Stufe", m.stufe, None),
+            ("Aktive Stufen", ", ".join(m.aktive_stufen), "aktive_stufen"),
+            ("Leitungstätigkeit", "Ja" if m.leiter else "Nein", None),
+            ("Status", m.status, None),
+        ):
+            ttk.Label(inhalt, text=titel, style="Dialog.TLabel").grid(row=zeile, column=0, sticky="nw")
+            ttk.Label(inhalt, text=anzeigen(wert, feld), style="Dialog.TLabel", wraplength=180).grid(
+                row=zeile, column=1, sticky="nw", padx=12
+            )
+            zeile += 1
+        ttk.Separator(inhalt).grid(row=zeile, column=0, columnspan=3, sticky="ew", pady=10)
+        zeile += 1
+        ttk.Label(inhalt, text="Vorgeschlagene Gruppen", style="FieldLabel.TLabel").grid(
+            row=zeile, column=0, columnspan=3, sticky="w"
+        )
+        zeile += 1
+        ttk.Label(
+            inhalt, text="Ausgewählte Gruppen werden ohne Beginndatum zugeordnet.",
+            style="DialogHint.TLabel", wraplength=600,
+        ).grid(row=zeile, column=0, columnspan=3, sticky="w", pady=(2, 4))
+        zeile += 1
+        stufen_namen = {wert.casefold() for wert in (m.stufe, *m.aktive_stufen)}
+        if "wölflinge" in stufen_namen:
+            stufen_namen.add("wölfling")
+        self.gruppen = {}
+        gruppen_anzahl = Counter(gruppe.id for gruppe in self.einstellungen.gruppen.values())
+        fehlend = sorted(stufen_namen - {stufe.casefold() for stufe in STUFEN}
+                         - {"", "leiter", "wölflinge"})
+        for stufe in STUFEN:
+            if stufe.casefold() not in stufen_namen:
+                continue
+            gruppe = self.einstellungen.gruppen.get(stufe)
+            if gruppe is None or gruppen_anzahl[gruppe.id] != 1:
+                fehlend.append(stufe)
+                continue
+            variable = tk.BooleanVar(value=True)
+            self.gruppen[gruppe.id] = variable
+            auswahl = ttk.Checkbutton(
+                inhalt, text=f"{stufe}: {gruppe.name}", variable=variable,
+                style="Card.TCheckbutton",
+            )
+            auswahl.grid(row=zeile, column=0, columnspan=3, sticky="w")
+            auswahl.bind("<FocusIn>", self._fokus_sichtbar)
+            self.gruppen_widgets.append(auswahl)
+            zeile += 1
+        if "aktive_stufen" in m.unbekannte_felder:
+            fehlend.append("aktive Stufen nicht vollständig lesbar")
+        if not self.gruppen and not fehlend:
+            fehlend.append("keine Altersstufe zugeordnet")
+        if fehlend:
+            ttk.Label(
+                inhalt, text="Nicht vorgeschlagen: " + ", ".join(fehlend)
+                + ". Gruppenzuordnungen können in den Einstellungen angepasst werden.",
+                style="DialogHint.TLabel", wraplength=600, justify="left",
+            ).grid(row=zeile, column=0, columnspan=3, sticky="w")
+            zeile += 1
+        self.gruppen_laden_button = ttk.Button(
+            inhalt, text="Weitere Gruppen aus easyVerein laden", command=self._gruppen_abrufen,
+        )
+        self.gruppen_laden_button.grid(row=zeile, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.gruppen_laden_button.bind("<FocusIn>", self._fokus_sichtbar)
+        self.gruppen_laden_button.bind("<Return>", self._button_ausloesen)
+        zeile += 1
+        self.weitere_gruppen_rahmen = ttk.Frame(inhalt, style="CardBody.TFrame")
+        self.weitere_gruppen_rahmen.grid(row=zeile, column=0, columnspan=3, sticky="ew")
+        zeile += 1
+        ttk.Label(
+            inhalt, text="* Pflichtfeld. Vollständige Leserechte sind nötig; "
+            "parallele Anlagen können Dubletten erzeugen.",
+            style="DialogHint.TLabel", wraplength=600, justify="left",
+        ).grid(row=zeile, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        self._mausrad_binden(inhalt)
+        return self.eingaben["anmeldename"]
+
+    def _mausrad_binden(self, widget):
+        widget.bind("<MouseWheel>", self._scrollen, add="+")
+        for kind in widget.winfo_children():
+            self._mausrad_binden(kind)
+
+    def _scrollen(self, event):
+        self.canvas.yview_scroll(-int(event.delta / 120), "units")
+        return "break"
+
+    def _fokus_sichtbar(self, event):
+        widget_im_canvas_sichtbar(self.canvas, event.widget)
+
+    def _feldfehler_loeschen(self, name):
+        self.feldfehler[name].set("")
+        self.fehler_labels[name].grid_remove()
+        self.eingaben[name].configure(style="TEntry")
+
+    def buttonbox(self):
+        box = ttk.Frame(self, padding=(12, 6, 12, 10))
+        box.pack(side="bottom", fill="x")
+        self.status = tk.StringVar(value="Vorschläge prüfen. Für die Dublettenprüfung "
+                                         "sind vollständige Leserechte erforderlich.")
+        self.status_label = ttk.Label(box, textvariable=self.status, wraplength=850, justify="left")
+        self.status_label.pack(fill="x", pady=(0, 4))
+        box.bind("<Configure>", lambda event: self.status_label.configure(
+            wraplength=max(200, event.width - 24)
+        ))
+        self.fortschrittsbalken = ttk.Progressbar(box, mode="indeterminate")
+        self.fortschrittsbalken.pack(fill="x", pady=(0, 6))
+        aktionen = ttk.Frame(box)
+        aktionen.pack(anchor="e")
+        self.abbrechen_button = ttk.Button(aktionen, text="Abbrechen", command=self.cancel)
+        self.abbrechen_button.pack(side="left", padx=(0, 8))
+        self.anlegen_button = ttk.Button(
+            aktionen, text="In easyVerein anlegen", command=self.ok, style="Accent.TButton",
+        )
+        self.anlegen_button.pack(side="left")
+        self.abbrechen_button.bind("<Return>", self._button_ausloesen)
+        self.anlegen_button.bind("<Return>", self._button_ausloesen)
+        self.bind("<Escape>", self.cancel)
+
+    @staticmethod
+    def _button_ausloesen(event):
+        event.widget.invoke()
+        return "break"
+
+    def validate(self):
+        werte = {name: variable.get().strip() for name, variable in self.variablen.items()}
+        fehler = {}
+        for key in ("vorname", "nachname", "anmeldename"):
+            if not werte[key]:
+                fehler[key] = "Dieses Feld ist erforderlich."
+        for key, maximum in (("vorname", 128), ("nachname", 128), ("strasse", 128),
+                             ("plz", 20), ("ort", 100)):
+            if len(werte[key]) > maximum:
+                fehler[key] = f"Höchstens {maximum} Zeichen eingeben."
+        daten = {}
+        for key in ("geburtsdatum", "eintrittsdatum"):
+            text = werte[key]
+            if not text:
+                daten[key] = None
+                continue
+            try:
+                datum = (datetime.strptime(text, "%d.%m.%Y").date()
+                         if "." in text else date.fromisoformat(text))
+                if text not in (datum.strftime("%d.%m.%Y"), datum.isoformat()):
+                    raise ValueError("Ungültiges Datumsformat")
+                daten[key] = datum
+            except ValueError:
+                fehler[key] = "Gültiges Datum als TT.MM.JJJJ eingeben."
+        if fehler:
+            for name in self.eingaben:
+                self._feldfehler_loeschen(name)
+            for name, meldung in fehler.items():
+                self.feldfehler[name].set(meldung)
+                self.fehler_labels[name].grid()
+                self.eingaben[name].configure(style="Error.TEntry")
+            self.status.set("Bitte die gekennzeichneten Angaben korrigieren.")
+            self.status_label.configure(style="Status.Error.TLabel")
+            self.eingaben[next(iter(fehler))].focus_set()
+            return False
+        self.anlage_daten = AnlageDaten(
+            nummer=self.mitglied.nummer, nami_vorname=self.mitglied.vorname,
+            nami_nachname=self.mitglied.nachname, vorname=werte["vorname"],
+            nachname=werte["nachname"], anmeldename=werte["anmeldename"],
+            geburtsdatum=daten["geburtsdatum"], eintrittsdatum=daten["eintrittsdatum"],
+            strasse=werte["strasse"], plz=werte["plz"], ort=werte["ort"],
+            gruppen_ids=tuple(id_ for id_, variable in self.gruppen.items() if variable.get()),
+        )
+        return True
+
+    def ok(self, event=None):
+        if self.laeuft or self.schreibversuch or not self.validate():
+            return "break" if event is not None else None
+        self._hintergrund_starten(
+            self._anlage_im_hintergrund, (self.anlage_daten,), "Dublettenprüfung wird vorbereitet …",
+        )
+        return "break" if event is not None else None
+
+    def _hintergrund_starten(self, ziel, argumente, meldung):
+        self.laeuft = True
+        self._bedienbar(False)
+        self.status.set(meldung)
+        self.status_label.configure(style="Status.Pending.TLabel")
+        self.fortschrittsbalken.start(12)
+        try:
+            threading.Thread(target=ziel, args=argumente, daemon=True).start()
+        except RuntimeError:
+            self.laeuft = False
+            self.fortschrittsbalken.stop()
+            self._bedienbar(True)
+            self.status.set("Der Hintergrundvorgang konnte nicht gestartet werden. "
+                            "Es wurden keine Daten übertragen.")
+            self.status_label.configure(style="Status.Error.TLabel")
+            return
+        self.after(100, self._anlage_ergebnis_pruefen)
+
+    def _bedienbar(self, bedienbar):
+        zustand = "normal" if bedienbar else "disabled"
+        for widget in (*self.eingaben.values(), *self.gruppen_widgets):
+            widget.configure(state=zustand)
+        self.anlegen_button.configure(state=zustand)
+        self.abbrechen_button.configure(state=zustand)
+        self.gruppen_laden_button.configure(
+            state="normal" if bedienbar and not self.weitere_gruppen_geladen else "disabled"
+        )
+
+    def _gruppen_abrufen(self):
+        if self.laeuft or self.schreibversuch or self.weitere_gruppen_geladen:
+            return
+        self._hintergrund_starten(self._gruppen_im_hintergrund, (), "Mitgliedergruppen werden geladen …")
+
+    def _gruppen_im_hintergrund(self):
+        try:
+            gruppen = gruppen_laden(self.schluessel)
+        except EasyVereinFehler as fehler:
+            self.ereignisse.put(("gruppen_fehler", str(fehler)))
+        except HTTPError as fehler:
+            status = fehler.response.status_code if fehler.response is not None else "unbekannt"
+            self.ereignisse.put(("gruppen_fehler", f"Gruppen konnten nicht geladen werden (HTTP {status})."))
+        except Exception as fehler:
+            self.ereignisse.put(("gruppen_fehler", f"Gruppen konnten nicht geladen werden "
+                                 f"({type(fehler).__name__})."))
+        else:
+            self.ereignisse.put(("gruppen", gruppen))
+
+    def _anlage_im_hintergrund(self, daten):
+        try:
+            mitglied_anlegen(
+                self.schluessel, daten, feldname=self.einstellungen.feldname,
+                fortschritt=lambda text: self.ereignisse.put(("fortschritt", text)),
+            )
+        except AnlageFehler as fehler:
+            self.ereignisse.put(("fehler", str(fehler), fehler.schreibversuch))
+        except Exception as fehler:
+            self.ereignisse.put((
+                "fehler", f"Die Anlage wurde unerwartet unterbrochen ({type(fehler).__name__}). "
+                "Bitte den Zustand in easyVerein vor einem erneuten Versuch prüfen.", True,
+            ))
+        else:
+            self.ereignisse.put(("erfolg",))
+
+    def _anlage_ergebnis_pruefen(self):
+        while True:
+            try:
+                ereignis = self.ereignisse.get_nowait()
+            except queue.Empty:
+                if self.laeuft:
+                    self.after(100, self._anlage_ergebnis_pruefen)
+                return
+            if ereignis[0] == "fortschritt":
+                self.status.set(ereignis[1])
+                continue
+            self.laeuft = False
+            self.fortschrittsbalken.stop()
+            if ereignis[0] in ("gruppen", "gruppen_fehler"):
+                if ereignis[0] == "gruppen":
+                    self.weitere_gruppen_geladen = True
+                    anzahl = 0
+                    for gruppe in ereignis[1]:
+                        if gruppe.id in self.gruppen:
+                            continue
+                        variable = tk.BooleanVar(value=False)
+                        self.gruppen[gruppe.id] = variable
+                        auswahl = ttk.Checkbutton(
+                            self.weitere_gruppen_rahmen, text=f"{gruppe.name} (ID {gruppe.id})",
+                            variable=variable, style="Card.TCheckbutton",
+                        )
+                        auswahl.pack(anchor="w")
+                        auswahl.bind("<FocusIn>", self._fokus_sichtbar)
+                        auswahl.bind("<MouseWheel>", self._scrollen, add="+")
+                        self.gruppen_widgets.append(auswahl)
+                        anzahl += 1
+                    self.status.set(f"{anzahl} weitere Gruppen verfügbar; bitte bei Bedarf auswählen.")
+                    self.status_label.configure(style="Status.Neutral.TLabel")
+                else:
+                    self.status.set(ereignis[1])
+                    self.status_label.configure(style="Status.Error.TLabel")
+                self._bedienbar(True)
+                return
+            if ereignis[0] == "erfolg":
+                self.result = (True, True)
+                super().cancel()
+                return
+            self.schreibversuch = ereignis[2]
+            self.status.set(ereignis[1])
+            self.status_label.configure(style="Status.Error.TLabel")
+            if self.schreibversuch:
+                self.result = (True, False)
+                self.abbrechen_button.configure(state="normal", text="Schließen")
+                self.abbrechen_button.focus_set()
+            else:
+                self._bedienbar(True)
+
+    def cancel(self, event=None):
+        if self.laeuft:
+            return
+        super().cancel(event)
+
+
 class Anwendung(tk.Tk):
     def __init__(self, einstellungen=None):
         super().__init__()
@@ -88,6 +527,7 @@ class Anwendung(tk.Tk):
         self.nami_ereignisse: queue.Queue[NaMiFortschritt] = queue.Queue()
         self.easy_ergebnisse = queue.Queue()
         self.gruppen_ergebnisse = queue.Queue()
+        self.anlage_gesperrt = set()
         self.einstellungen = einstellungen if einstellungen is not None else einstellungen_laden()
         self.easy_status = {}
         self.datenvergleiche = {}
@@ -96,6 +536,7 @@ class Anwendung(tk.Tk):
         self.laeuft = False
         self.easy_abgeglichen = False
         self.sortierungen = {}
+        self.unzugeordnet_sortierung = None
         self.detail_werte = {}
 
         hauptbereich = ttk.Frame(self, style="App.TFrame", padding=(20, 10))
@@ -125,11 +566,42 @@ class Anwendung(tk.Tk):
         self.laden.grid(row=0, column=0, sticky="w", padx=(0, 12))
         self.einstellungen_fenster = tk.Toplevel(self)
         self.einstellungen_fenster.title("Einstellungen")
+        fenstergroesse_an_bildschirm_anpassen(self.einstellungen_fenster, 700, 600, 480, 360)
         self.einstellungen_fenster.withdraw()
         self.einstellungen_fenster.transient(self)
         self.einstellungen_fenster.protocol("WM_DELETE_WINDOW", self.einstellungen_schliessen)
-        einstellungen_rahmen = ttk.Frame(self.einstellungen_fenster, padding=16)
-        einstellungen_rahmen.pack(fill="both", expand=True)
+        self.einstellungen_fenster.bind("<Escape>", lambda _event: self.einstellungen_schliessen())
+        einstellungen_fuss = ttk.Frame(self.einstellungen_fenster, padding=(12, 4, 12, 10))
+        einstellungen_fuss.pack(side="bottom", fill="x")
+        einstellungen_ansicht = ttk.Frame(self.einstellungen_fenster)
+        einstellungen_ansicht.pack(fill="both", expand=True)
+        einstellungen_ansicht.rowconfigure(0, weight=1)
+        einstellungen_ansicht.columnconfigure(0, weight=1)
+        self.einstellungen_canvas = tk.Canvas(
+            einstellungen_ansicht, background="#F3F6FA", highlightthickness=0
+        )
+        einstellungen_scroll_y = ttk.Scrollbar(
+            einstellungen_ansicht, orient="vertical", command=self.einstellungen_canvas.yview
+        )
+        einstellungen_scroll_x = ttk.Scrollbar(
+            einstellungen_ansicht, orient="horizontal", command=self.einstellungen_canvas.xview
+        )
+        self.einstellungen_canvas.configure(
+            yscrollcommand=einstellungen_scroll_y.set, xscrollcommand=einstellungen_scroll_x.set
+        )
+        self.einstellungen_canvas.grid(row=0, column=0, sticky="nsew")
+        einstellungen_scroll_y.grid(row=0, column=1, sticky="ns")
+        einstellungen_scroll_x.grid(row=1, column=0, sticky="ew")
+        einstellungen_rahmen = ttk.Frame(self.einstellungen_canvas, padding=16)
+        einstellungen_inhalt = self.einstellungen_canvas.create_window(
+            (0, 0), window=einstellungen_rahmen, anchor="nw"
+        )
+        einstellungen_rahmen.bind("<Configure>", lambda _event: self.einstellungen_canvas.configure(
+            scrollregion=self.einstellungen_canvas.bbox("all")
+        ))
+        self.einstellungen_canvas.bind("<Configure>", lambda event: self.einstellungen_canvas.itemconfigure(
+            einstellungen_inhalt, width=max(event.width, einstellungen_rahmen.winfo_reqwidth())
+        ))
         einstellungen_rahmen.columnconfigure(1, weight=1)
         ttk.Label(einstellungen_rahmen, text="NaMi-Zugang").grid(row=0, column=0, sticky="w")
         self.zugangsdaten_button = ttk.Button(
@@ -164,6 +636,11 @@ class Anwendung(tk.Tk):
                                           command=self.abgleichen, state="disabled",
                                           style="Accent.TButton")
         self.abgleich_button.grid(row=0, column=1, sticky="w")
+        self.anlage_button = ttk.Button(
+            aktionen, text="In easyVerein anlegen", command=self.anlage_oeffnen, state="disabled",
+        )
+        self.anlage_button.grid(row=0, column=2, sticky="e", padx=(12, 0))
+        self.anlage_hinweis = tk.StringVar(value="Für die Anlage ein Mitglied auswählen.")
         aktionen.columnconfigure(1, weight=1)
         self.schluessel_status = tk.StringVar()
         self.schluessel_status_label = ttk.Label(
@@ -187,9 +664,8 @@ class Anwendung(tk.Tk):
         ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 12))
         ttk.Label(einstellungen_rahmen, text="Mitgliedsnummernfeld").grid(row=5, column=0, sticky="w")
         self.feldname_eingabe = tk.StringVar()
-        ttk.Entry(einstellungen_rahmen, textvariable=self.feldname_eingabe).grid(
-            row=5, column=1, sticky="ew", padx=(12, 0)
-        )
+        self.feldname_feld = ttk.Entry(einstellungen_rahmen, textvariable=self.feldname_eingabe)
+        self.feldname_feld.grid(row=5, column=1, sticky="ew", padx=(12, 0))
         ttk.Label(
             einstellungen_rahmen, text="NaMi-Stufen → easyVerein-Mitgliedergruppen (optional)"
         ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(16, 4))
@@ -211,14 +687,18 @@ class Anwendung(tk.Tk):
         ttk.Label(
             einstellungen_rahmen,
             text="Feldname und Zuordnungen werden erst mit dem Button unten gespeichert. "
-                 "Die Zuordnungen werden für den lesenden Stufenvergleich verwendet.",
+                 "Die Zuordnungen dienen dem Vergleich und als Vorschlag bei der Anlage.",
             wraplength=480,
         ).grid(row=13, column=0, columnspan=2, sticky="w", pady=(8, 8))
         self.einstellungen_speichern_button = ttk.Button(
-            einstellungen_rahmen, text="Feldname und Zuordnungen speichern",
-            command=self.einstellungen_anwenden
+            einstellungen_fuss, text="Feldname und Zuordnungen speichern",
+            command=self.einstellungen_anwenden, style="Accent.TButton",
         )
-        self.einstellungen_speichern_button.grid(row=14, column=1, sticky="e")
+        self.einstellungen_speichern_button.pack(side="right")
+        ttk.Button(
+            einstellungen_fuss, text="Schließen", command=self.einstellungen_schliessen,
+        ).pack(side="right", padx=(0, 8))
+        self._einstellungen_navigation_binden(einstellungen_rahmen)
 
         filterrahmen = ttk.LabelFrame(
             hauptbereich, text="Mitglieder filtern", style="Card.TLabelframe", padding=(12, 8)
@@ -226,7 +706,9 @@ class Anwendung(tk.Tk):
         filterrahmen.pack(fill="x", pady=(0, 6))
         self.filter = {}
         self._erweiterte_filter_sichtbar = False
-        self._filterfeld_erstellen(filterrahmen, "Name", 0)
+        self.namensfilter = self._filterfeld_erstellen(filterrahmen, "Name", 0)
+        self.bind("<Control-f>", self._namensfilter_fokussieren)
+        self.bind("<Control-F>", self._namensfilter_fokussieren)
         self._filterfeld_erstellen(filterrahmen, "easyVerein-Status", 1)
         self.datenvergleich_filter = self._filterfeld_erstellen(filterrahmen, "Datenvergleich", 2)
         filterrahmen.columnconfigure(0, weight=2)
@@ -258,9 +740,9 @@ class Anwendung(tk.Tk):
         )
         ttk.Label(
             zusammenfassung, textvariable=self.vergleich_zusammenfassung,
-            style="Subtitle.TLabel", wraplength=900,
+            style="CardSubtitle.TLabel", wraplength=900,
         ).pack(anchor="w", pady=(0, 6))
-        kennzahlen = ttk.Frame(zusammenfassung, style="App.TFrame")
+        kennzahlen = ttk.Frame(zusammenfassung, style="CardBody.TFrame")
         kennzahlen.pack(fill="x")
         self.zusammenfassung_werte = {}
         kacheltexte = {
@@ -370,6 +852,8 @@ class Anwendung(tk.Tk):
         self.tabelle.bind("<Control-C>", self.zelle_kopieren)
         self.tabelle.bind("<<TreeviewSelect>>", self.auswahl_aktualisieren)
         self.tabelle.bind("<Button-3>", self.kontextmenue_zeigen)
+        self.tabelle.bind("<Shift-F10>", self.kontextmenue_tastatur)
+        self.tabelle.bind("<Menu>", self.kontextmenue_tastatur)
         schrift = tkfont.Font(root=self, font=self.style.lookup("Treeview.Heading", "font"))
         self._tabellen_mindestbreiten = {}
         self._tabellen_standardbreiten = {}
@@ -411,26 +895,46 @@ class Anwendung(tk.Tk):
         self._tabellenfarben_setzen(self.tabelle)
 
         nicht_zugeordnet_tab.columnconfigure(0, weight=1)
-        nicht_zugeordnet_tab.rowconfigure(1, weight=1)
+        nicht_zugeordnet_tab.rowconfigure(2, weight=1)
         ttk.Label(
             nicht_zugeordnet_tab,
             text="Diese Feldwerte haben keine lesbare Mitgliedsreferenz und sind keine bestätigten Mitgliedschaften.",
             style="Subtitle.TLabel", wraplength=700,
         ).grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=8)
+        suchbereich = ttk.Frame(nicht_zugeordnet_tab)
+        suchbereich.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 8))
+        ttk.Label(suchbereich, text="ID oder DPSG-Nummer:").pack(side="left", padx=(0, 6))
+        self.unzugeordnet_filter = tk.StringVar()
+        self.unzugeordnet_suche = ttk.Entry(suchbereich, textvariable=self.unzugeordnet_filter)
+        self.unzugeordnet_suche.pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            suchbereich, text="Filter zurücksetzen", command=lambda: self.unzugeordnet_filter.set("")
+        ).pack(side="left", padx=(6, 0))
         self.unzugeordnet_tabelle = ttk.Treeview(
             nicht_zugeordnet_tab, columns=("id", "nummer"), show="headings", selectmode="browse"
         )
-        self.unzugeordnet_tabelle.heading("id", text="Feldzuordnungs-ID")
-        self.unzugeordnet_tabelle.heading("nummer", text="DPSG-Mitgliedsnummer")
+        self.unzugeordnet_tabelle.bind("<Control-c>", self.zelle_kopieren)
+        self.unzugeordnet_tabelle.bind("<Control-C>", self.zelle_kopieren)
+        self.unzugeordnet_tabelle.bind("<Button-3>", self.kontextmenue_zeigen)
+        self.unzugeordnet_tabelle.bind("<Shift-F10>", self.kontextmenue_tastatur)
+        self.unzugeordnet_tabelle.bind("<Menu>", self.kontextmenue_tastatur)
+        self.unzugeordnet_spalten_titel = {
+            "id": "Feldzuordnungs-ID", "nummer": "DPSG-Mitgliedsnummer"
+        }
+        for spalte, titel in self.unzugeordnet_spalten_titel.items():
+            self.unzugeordnet_tabelle.heading(
+                spalte, text=titel, command=lambda key=spalte: self.unzugeordnete_sortieren(key)
+            )
         self.unzugeordnet_tabelle.column("id", width=170, minwidth=100)
         self.unzugeordnet_tabelle.column("nummer", width=220, minwidth=140)
-        self.unzugeordnet_tabelle.grid(row=1, column=0, sticky="nsew", padx=(8, 0), pady=(0, 8))
+        self.unzugeordnet_tabelle.grid(row=2, column=0, sticky="nsew", padx=(8, 0), pady=(0, 8))
         unzugeordnet_y = ttk.Scrollbar(
             nicht_zugeordnet_tab, orient="vertical", command=self.unzugeordnet_tabelle.yview
         )
         self.unzugeordnet_tabelle.configure(yscrollcommand=unzugeordnet_y.set)
-        unzugeordnet_y.grid(row=1, column=1, sticky="ns", padx=(0, 8), pady=(0, 8))
+        unzugeordnet_y.grid(row=2, column=1, sticky="ns", padx=(0, 8), pady=(0, 8))
         self._tabellenfarben_setzen(self.unzugeordnet_tabelle)
+        self.unzugeordnet_filter.trace_add("write", self._unzugeordnete_anzeigen)
         self._unzugeordnete_anzeigen()
 
         detail_canvas = self.detail_canvas = tk.Canvas(
@@ -440,7 +944,7 @@ class Anwendung(tk.Tk):
         detail_canvas.configure(yscrollcommand=detail_scrollbar.set)
         detail_canvas.pack(side="left", fill="both", expand=True)
         detail_scrollbar.pack(side="right", fill="y")
-        detail_inhalt = ttk.Frame(detail_canvas, style="App.TFrame", padding=(1, 1, 8, 1))
+        detail_inhalt = ttk.Frame(detail_canvas, style="CardBody.TFrame", padding=(1, 1, 8, 1))
         detail_fenster = detail_canvas.create_window((0, 0), window=detail_inhalt, anchor="nw")
         detail_inhalt.bind(
             "<Configure>",
@@ -455,7 +959,7 @@ class Anwendung(tk.Tk):
             detail_inhalt,
             text="Wählen Sie ein Mitglied aus der Liste aus, um NaMi-Daten und den "
                  "easyVerein-Abgleich zu sehen.",
-            style="Subtitle.TLabel", wraplength=details_mindestbreite, justify="left",
+            style="CardSubtitle.TLabel", wraplength=details_mindestbreite, justify="left",
         )
         self.detail_leer.pack(anchor="w", fill="x", pady=(8, 0))
         self.detail_nami = ttk.LabelFrame(
@@ -488,11 +992,15 @@ class Anwendung(tk.Tk):
         ttk.Label(
             easy_details,
             text="Zuordnung anhand der DPSG-Mitgliedsnummer; der Vergleich ist nur lesend.",
-            style="Subtitle.TLabel", wraplength=290, justify="left",
+            style="CardSubtitle.TLabel", wraplength=290, justify="left",
         ).pack(anchor="w", pady=(0, 6))
-        easy_status_detail = ttk.Frame(easy_details, style="App.TFrame")
+        easy_status_detail = ttk.Frame(easy_details, style="CardBody.TFrame")
         easy_status_detail.pack(fill="x")
         self._detailfeld_hinzufuegen(easy_status_detail, 0, "Abgleichstatus", "easyverein")
+        ttk.Label(
+            easy_details, textvariable=self.anlage_hinweis, style="CardSubtitle.TLabel",
+            wraplength=260, justify="left",
+        ).pack(anchor="w", fill="x", pady=(4, 0))
         self.detail_vergleich = ttk.LabelFrame(
             detail_inhalt, text="Datenvergleich (nur lesend)", style="Card.TLabelframe",
             padding=(10, 8),
@@ -507,9 +1015,10 @@ class Anwendung(tk.Tk):
         self.gleiche_daten_check = ttk.Checkbutton(
             self.detail_vergleich, text="Gleiche Daten ausblenden",
             variable=self.gleiche_daten_ausblenden, command=self.auswahl_aktualisieren,
+            style="Card.TCheckbutton",
         )
         self.gleiche_daten_check.pack(anchor="w", pady=(4, 0))
-        self.vergleich_detail_felder = ttk.Frame(self.detail_vergleich, style="App.TFrame")
+        self.vergleich_detail_felder = ttk.Frame(self.detail_vergleich, style="CardBody.TFrame")
         self.vergleich_detail_felder.pack(fill="x")
         self.vergleich_detail_felder.bind("<Configure>", self._vergleich_breite_anpassen)
         self.vergleich_felder = ()
@@ -543,6 +1052,21 @@ class Anwendung(tk.Tk):
         )
         self.einstellungen_fenster.deiconify()
         self.einstellungen_fenster.lift()
+        self.feldname_feld.focus_set()
+
+    def _einstellungen_navigation_binden(self, widget):
+        widget.bind("<MouseWheel>", self._einstellungen_scrollen, add="+")
+        if widget.winfo_class() in ("TButton", "TEntry", "TCombobox"):
+            widget.bind("<FocusIn>", self._einstellungen_fokus_sichtbar, add="+")
+        for kind in widget.winfo_children():
+            self._einstellungen_navigation_binden(kind)
+
+    def _einstellungen_scrollen(self, event):
+        self.einstellungen_canvas.yview_scroll(-int(event.delta / 120), "units")
+        return "break"
+
+    def _einstellungen_fokus_sichtbar(self, event):
+        widget_im_canvas_sichtbar(self.einstellungen_canvas, event.widget)
 
     def _gruppen_anzeigen(self, gruppen, zuordnungen, *, geladen):
         verfuegbar = {gruppe.id: gruppe for gruppe in gruppen}
@@ -723,6 +1247,13 @@ class Anwendung(tk.Tk):
             variable.trace_add("write", self._filterstatus_aktualisieren)
         return feld
 
+    def _namensfilter_fokussieren(self, _event=None):
+        if self.notebook.index(self.notebook.select()) == 1:
+            self.unzugeordnet_suche.focus_set()
+        else:
+            self.namensfilter.focus_set()
+        return "break"
+
     def _filterstatus_aktualisieren(self, *_):
         aktive_filter = sum(
             bool(self.filter[name].get()) and self.filter[name].get() != "Alle"
@@ -754,6 +1285,14 @@ class Anwendung(tk.Tk):
                              font=("Segoe UI", 20, "bold"))
         self.style.configure("Subtitle.TLabel", background="#F3F6FA", foreground="#596579",
                              font=("Segoe UI", 9))
+        self.style.configure("CardSubtitle.TLabel", background="#FFFFFF", foreground="#596579",
+                             font=("Segoe UI", 9))
+        self.style.configure("Dialog.TLabel", background="#FFFFFF", foreground="#172B4D",
+                             font=("Segoe UI", 9))
+        self.style.configure("DialogHint.TLabel", background="#FFFFFF", foreground="#596579",
+                             font=("Segoe UI", 9))
+        self.style.configure("DialogError.TLabel", background="#FFFFFF", foreground="#B42318",
+                             font=("Segoe UI", 9))
         self.style.configure("FieldLabel.TLabel", background="#FFFFFF", foreground="#596579",
                              font=("Segoe UI", 8, "bold"))
         self.style.configure("DetailValue.TLabel", background="#FFFFFF", foreground="#172B4D",
@@ -782,6 +1321,10 @@ class Anwendung(tk.Tk):
             lightcolor=[("focus", "#1769AA")],
             darkcolor=[("focus", "#1769AA")],
         )
+        self.style.configure("Error.TEntry", padding=5, bordercolor="#B42318",
+                             lightcolor="#B42318", darkcolor="#B42318")
+        self.style.configure("Card.TCheckbutton", background="#FFFFFF", foreground="#172B4D")
+        self.style.map("Card.TCheckbutton", background=[("active", "#FFFFFF")])
         self.style.configure(
             "TCombobox", padding=4, bordercolor="#98A2B3",
             lightcolor="#98A2B3", darkcolor="#98A2B3",
@@ -808,10 +1351,10 @@ class Anwendung(tk.Tk):
                              font=("Segoe UI", 13, "bold"))
         self.style.configure("MetricDescription.TLabel", background="#EEF3F8", foreground="#596579",
                              font=("Segoe UI", 8))
-        self.style.configure("Status.Neutral.TLabel", background="#FFFFFF", foreground="#596579")
-        self.style.configure("Status.Pending.TLabel", background="#FFFFFF", foreground="#8A4B0F")
-        self.style.configure("Status.Success.TLabel", background="#FFFFFF", foreground="#067647")
-        self.style.configure("Status.Error.TLabel", background="#FFFFFF", foreground="#B42318")
+        self.style.configure("Status.Neutral.TLabel", background="#F3F6FA", foreground="#596579")
+        self.style.configure("Status.Pending.TLabel", background="#F3F6FA", foreground="#8A4B0F")
+        self.style.configure("Status.Success.TLabel", background="#F3F6FA", foreground="#067647")
+        self.style.configure("Status.Error.TLabel", background="#F3F6FA", foreground="#B42318")
         self.style.configure("Treeview", rowheight=28, background="#FFFFFF",
                              fieldbackground="#FFFFFF", foreground="#1F2937",
                              font=("Segoe UI", 9))
@@ -866,6 +1409,8 @@ class Anwendung(tk.Tk):
             self.tabelle.column(spalte, width=spaltenbreite)
 
     def _details_leeren(self):
+        self.anlage_button.configure(state="disabled")
+        self.anlage_hinweis.set("Für die Anlage ein Mitglied auswählen.")
         for variable in self.detail_werte.values():
             variable.set("—")
         if hasattr(self, "detail_nami"):
@@ -925,6 +1470,9 @@ class Anwendung(tk.Tk):
         for key, variable in self.detail_werte.items():
             variable.set(werte[key] or "—")
         self._vergleich_details_anzeigen(mitglied)
+        hinweis = self._anlage_hinderungsgrund(mitglied)
+        self.anlage_button.configure(state="disabled" if hinweis else "normal")
+        self.anlage_hinweis.set(hinweis or "Eine erneute Dublettenprüfung erfolgt vor der Anlage.")
 
     def _vergleich_breite_anpassen(self, event=None):
         breite = max(60, (event.width if event else self.vergleich_detail_felder.winfo_width()) - 4)
@@ -961,7 +1509,7 @@ class Anwendung(tk.Tk):
                 )
             ttk.Label(
                 self.vergleich_detail_felder, text=hinweis,
-                style="Subtitle.TLabel", wraplength=260, justify="left",
+                style="CardSubtitle.TLabel", wraplength=260, justify="left",
             ).pack(anchor="w", pady=(4, 0))
             self._vergleich_breite_anpassen()
             return
@@ -972,15 +1520,15 @@ class Anwendung(tk.Tk):
         if vergleich.grund:
             ttk.Label(
                 self.vergleich_detail_felder, text=vergleich.grund,
-                style="Subtitle.TLabel", wraplength=260, justify="left",
+                style="CardSubtitle.TLabel", wraplength=260, justify="left",
             ).pack(anchor="w", pady=(4, 0))
         if not self.vergleich_felder and vergleich.felder and not vergleich.grund:
             ttk.Label(
                 self.vergleich_detail_felder, text="Alle verglichenen Felder stimmen überein.",
-                style="Subtitle.TLabel", wraplength=260, justify="left",
+                style="CardSubtitle.TLabel", wraplength=260, justify="left",
             ).pack(anchor="w", pady=(4, 0))
         for feld in self.vergleich_felder:
-            rahmen = ttk.Frame(self.vergleich_detail_felder, style="App.TFrame", padding=(0, 8, 0, 0))
+            rahmen = ttk.Frame(self.vergleich_detail_felder, style="CardBody.TFrame", padding=(0, 8, 0, 0))
             rahmen.pack(fill="x")
             ttk.Label(rahmen, text=f"{feld.titel}: {feld.ergebnis}",
                       style="FieldLabel.TLabel", wraplength=260, justify="left").pack(anchor="w")
@@ -989,6 +1537,79 @@ class Anwendung(tk.Tk):
                     ttk.Label(rahmen, text=text, style="DetailValue.TLabel",
                               wraplength=260, justify="left").pack(anchor="w", fill="x")
         self._vergleich_breite_anpassen()
+
+    def _anlage_hinderungsgrund(self, mitglied):
+        if self.laeuft:
+            return "Bitte den laufenden Vorgang abwarten."
+        if mitglied.status.casefold() != "aktiv":
+            return "Nur aktive NaMi-Mitglieder können angelegt werden."
+        if not all(wert.strip() for wert in (mitglied.nummer, mitglied.vorname, mitglied.nachname)):
+            return "Für die Dublettenprüfung müssen NaMi-Nummer, Vor- und Nachname vorliegen."
+        if sum(m.nummer == mitglied.nummer for m in self.mitglieder) != 1:
+            return "Die NaMi-Mitgliedsnummer ist mehrfach vorhanden."
+        if mitglied.nummer in self.anlage_gesperrt:
+            return "Ein Schreibversuch wurde bereits ausgeführt; bitte easyVerein prüfen."
+        if not self.easy_abgeglichen:
+            return "Vor der Anlage bitte mit easyVerein abgleichen."
+        if self._easy_status_fuer(mitglied) != EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN:
+            return "Der Abgleich zeigt einen vorhandenen oder ungeklärten Eintrag."
+        return ""
+
+    def _anlage_moeglich(self, mitglied):
+        return not self._anlage_hinderungsgrund(mitglied)
+
+    def anlage_oeffnen(self):
+        auswahl = self.tabelle.selection()
+        mitglied = self.tabellen_mitglieder.get(auswahl[0]) if auswahl else None
+        if mitglied is None or not self._anlage_moeglich(mitglied):
+            messagebox.showwarning(
+                "Mitglied anlegen",
+                "Die Anlage erfordert ein aktives NaMi-Mitglied mit eindeutiger Nummer und "
+                "einen erfolgreichen Abgleich ohne aktive easyVerein-Mitgliedschaft.",
+            )
+            return
+        try:
+            schluessel = schluessel_laden()
+        except Exception as fehler:
+            messagebox.showerror("easyVerein", f"Der API-Schlüssel konnte nicht gelesen werden "
+                                 f"({type(fehler).__name__}).")
+            return
+        if not schluessel:
+            messagebox.showwarning("easyVerein", "Bitte zuerst einen API-Schlüssel speichern.")
+            return
+        self.laeuft = True
+        self.laden.configure(state="disabled")
+        self.abgleich_button.configure(state="disabled")
+        self._einstellungen_bedienbar(False)
+        try:
+            dialog = MitgliedAnlegenDialog(self, mitglied, self.einstellungen, schluessel)
+        finally:
+            self.laeuft = False
+            self.laden.configure(state="normal")
+            self._einstellungen_bedienbar(True)
+            self.abgleich_button.configure(state="normal" if self.mitglieder else "disabled")
+        if dialog.result is None:
+            self.auswahl_aktualisieren()
+            return
+        schreibversuch, erfolgreich = dialog.result
+        if schreibversuch:
+            self.anlage_gesperrt.add(mitglied.nummer)
+            self.easy_abgeglichen = False
+            self.easy_status = {}
+            self.datenvergleiche = {}
+            self.easy_unzugeordnet = ()
+            self._unzugeordnete_anzeigen()
+            self.zusammenfassung_aktualisieren()
+        self.anzeigen()
+        if not erfolgreich:
+            self.meldung.set("Anlage unvollständig: Bitte den Zustand in easyVerein prüfen.")
+            self.meldung_label.configure(style="Status.Error.TLabel")
+        else:
+            messagebox.showinfo(
+                "Mitglied anlegen",
+                "Die Anlage wurde von easyVerein bestätigt. Der Abgleich wird erneut gestartet.",
+            )
+            self.abgleichen()
 
     def auswahl_aktualisieren(self, _event=None):
         auswahl = self.tabelle.selection()
@@ -1067,13 +1688,49 @@ class Anwendung(tk.Tk):
             f"{unvollstaendig} nicht vollständig prüfbar (Überschneidungen möglich)."
         )
 
-    def _unzugeordnete_anzeigen(self):
+    def unzugeordnete_sortieren(self, spalte):
+        absteigend = (
+            self.unzugeordnet_sortierung is not None
+            and self.unzugeordnet_sortierung == (spalte, False)
+        )
+        self.unzugeordnet_sortierung = (spalte, absteigend)
+        self._unzugeordnete_sortierung_anwenden()
+
+    def _unzugeordnete_sortierung_anwenden(self):
+        if self.unzugeordnet_sortierung is None:
+            return
+        spalte, absteigend = self.unzugeordnet_sortierung
+        zeilen = sorted(
+            self.unzugeordnet_tabelle.get_children(),
+            key=lambda zeile: self.unzugeordnet_tabelle.set(zeile, spalte).casefold(),
+            reverse=absteigend,
+        )
+        for index, zeile in enumerate(zeilen):
+            self.unzugeordnet_tabelle.move(zeile, "", index)
+        for key, titel in self.unzugeordnet_spalten_titel.items():
+            pfeil = (" ↓" if absteigend else " ↑") if key == spalte else ""
+            self.unzugeordnet_tabelle.heading(key, text=titel + pfeil)
+
+    def _unzugeordnete_anzeigen(self, *_):
+        auswahl = self.unzugeordnet_tabelle.selection()
+        ausgewaehlte_id = (
+            self.unzugeordnet_tabelle.set(auswahl[0], "id") if auswahl else None
+        )
         self.unzugeordnet_tabelle.delete(*self.unzugeordnet_tabelle.get_children())
+        suchtext = self.unzugeordnet_filter.get().strip().casefold()
         for feld in self.easy_unzugeordnet:
-            self.unzugeordnet_tabelle.insert(
+            if suchtext and not any(
+                suchtext in wert.casefold() for wert in (str(feld.id), feld.nummer or "")
+            ):
+                continue
+            zeile = self.unzugeordnet_tabelle.insert(
                 "", "end",
                 values=(feld.id, feld.nummer or "(keine Nummer)"),
             )
+            if str(feld.id) == ausgewaehlte_id:
+                self.unzugeordnet_tabelle.selection_set(zeile)
+                self.unzugeordnet_tabelle.focus(zeile)
+        self._unzugeordnete_sortierung_anwenden()
         anzahl = len(self.easy_unzugeordnet)
         self.notebook.tab(
             1, text=f"Feldzuordnungen ohne Mitglied ({anzahl})"
@@ -1081,6 +1738,8 @@ class Anwendung(tk.Tk):
 
     def _ladevorgang_starten(self, meldung):
         self.laeuft = True
+        self.anlage_button.configure(state="disabled")
+        self.anlage_hinweis.set("Bitte den laufenden Vorgang abwarten.")
         self.meldung.set(meldung)
         self.meldung_label.configure(style="Status.Pending.TLabel")
         if meldung.startswith("NaMi"):
@@ -1098,25 +1757,50 @@ class Anwendung(tk.Tk):
         self.laeuft = False
 
     def kontextmenue_zeigen(self, event):
-        zeile = self.tabelle.identify_row(event.y)
-        spalte = self.tabelle.identify_column(event.x)
+        tabelle = event.widget
+        zeile = tabelle.identify_row(event.y)
+        spalte = tabelle.identify_column(event.x)
         if not zeile or not spalte:
             return "break"
-        self.tabelle.selection_set(zeile)
-        self.tabelle.focus(zeile)
+        tabelle.selection_set(zeile)
+        tabelle.focus(zeile)
+        self._kopiertabelle = tabelle
         self._kopierposition = (event.x, event.y)
-        menue = tk.Menu(self, tearoff=False)
-        menue.add_command(label="Zelle kopieren", command=self.zelle_kopieren)
-        menue.add_command(label="Markierte Zeile kopieren", command=self.zeile_kopieren)
-        menue.tk_popup(event.x_root, event.y_root)
+        self._kontextmenue_oeffnen(event.x_root, event.y_root)
         return "break"
 
-    def zeile_kopieren(self):
-        auswahl = self.tabelle.selection()
-        if not auswahl or auswahl[0] not in self.tabellen_mitglieder:
-            self.meldung.set("Zum Kopieren zuerst eine Mitgliedszeile markieren.")
+    def kontextmenue_tastatur(self, _event=None):
+        tabelle = _event.widget if _event is not None else self.tabelle
+        auswahl = tabelle.selection()
+        if not auswahl:
+            self.meldung.set("Zum Kopieren zuerst eine Zeile markieren.")
+            return "break"
+        tabelle.see(auswahl[0])
+        tabelle.update_idletasks()
+        position = tabelle.bbox(auswahl[0])
+        if not position:
+            self.meldung.set("Die markierte Zeile ist nicht sichtbar.")
+            return "break"
+        x, y = 5, position[1] + position[3] // 2
+        self._kopiertabelle = tabelle
+        self._kopierposition = (x, y)
+        self._kontextmenue_oeffnen(tabelle.winfo_rootx() + x, tabelle.winfo_rooty() + y)
+        return "break"
+
+    def _kontextmenue_oeffnen(self, x, y):
+        tabelle = self._kopiertabelle
+        menue = tk.Menu(self, tearoff=False)
+        menue.add_command(label="Zelle kopieren", command=self.zelle_kopieren)
+        menue.add_command(label="Markierte Zeile kopieren", command=lambda: self.zeile_kopieren(tabelle))
+        menue.tk_popup(x, y)
+
+    def zeile_kopieren(self, tabelle=None):
+        tabelle = tabelle if tabelle is not None else self.tabelle
+        auswahl = tabelle.selection()
+        if not auswahl or (tabelle is self.tabelle and auswahl[0] not in self.tabellen_mitglieder):
+            self.meldung.set("Zum Kopieren zuerst eine Zeile markieren.")
             return
-        werte = self.tabelle.item(auswahl[0], "values")
+        werte = tabelle.item(auswahl[0], "values")
         self._zwischenablage_befuellen("\t".join(werte), "Zeile in die Zwischenablage kopiert.")
 
     def zugangsdaten_eingeben(self):
@@ -1484,21 +2168,24 @@ class Anwendung(tk.Tk):
         self.meldung_label.configure(style="Status.Success.TLabel")
 
     def zelle_kopieren(self, _event=None):
-        position = getattr(self, "_kopierposition", None)
+        position = getattr(self, "_kopierposition", None) if _event is None else None
+        tabelle = (_event.widget if _event is not None
+                   else getattr(self, "_kopiertabelle", self.tabelle) if position is not None
+                   else self.tabelle)
+        self._kopierposition = None
         if position is None:
-            x, y = self.tabelle.winfo_pointerxy()
-            x -= self.tabelle.winfo_rootx()
-            y -= self.tabelle.winfo_rooty()
+            x, y = tabelle.winfo_pointerxy()
+            x -= tabelle.winfo_rootx()
+            y -= tabelle.winfo_rooty()
         else:
             x, y = position
-            self._kopierposition = None
-        zeile = self.tabelle.identify_row(y)
-        spalte = self.tabelle.identify_column(x)
-        if (self.tabelle.identify_region(x, y) != "cell"
-                or zeile not in self.tabelle.selection() or not spalte):
+        zeile = tabelle.identify_row(y)
+        spalte = tabelle.identify_column(x)
+        if (tabelle.identify_region(x, y) != "cell"
+                or zeile not in tabelle.selection() or not spalte):
             self.meldung.set("Zum Kopieren die Maus über eine Zelle der markierten Zeile halten.")
             return "break"
-        wert = self.tabelle.set(zeile, spalte)
+        wert = tabelle.set(zeile, spalte)
         self._zwischenablage_befuellen(wert, "Zellinhalt in die Zwischenablage kopiert.")
         return "break"
 
