@@ -633,8 +633,11 @@ class AnmeldungTests(unittest.TestCase):
 
     def test_tabellenueberschriften_sind_bei_standardgroesse_vollstaendig(self):
         anwendung = self.anwendung
+        max_breite, max_hoehe = anwendung.maxsize()
+        anwendung.maxsize(max(1320, max_breite), max(780, max_hoehe))
         anwendung.geometry("1320x780")
         anwendung.update()
+        self.assertEqual(anwendung.winfo_width(), 1320)
         schrift = tkfont.Font(root=anwendung, font=anwendung.style.lookup("Treeview.Heading", "font"))
         for spalte, titel in anwendung.spalten_titel.items():
             with self.subTest(spalte=spalte):
@@ -650,6 +653,8 @@ class AnmeldungTests(unittest.TestCase):
         def init_mit_skalierung(root, *args, **kwargs):
             tk_init(root, *args, **kwargs)
             root.tk.call("tk", "scaling", 1.333)
+            max_breite, max_hoehe = root.maxsize()
+            root.maxsize(max(1320, max_breite), max(780, max_hoehe))
 
         def design_mit_groesserer_schrift(root):
             design_einrichten(root)
@@ -660,6 +665,7 @@ class AnmeldungTests(unittest.TestCase):
             anwendung = Anwendung()
         try:
             anwendung.update()
+            self.assertEqual(anwendung.winfo_width(), 1320)
             self.assertAlmostEqual(anwendung.tabelle.xview()[1], 1.0)
             inhalt = anwendung.notebook.master.master
             inhalt.sashpos(0, 600)
@@ -671,6 +677,28 @@ class AnmeldungTests(unittest.TestCase):
             anwendung.update()
             self.assertEqual(inhalt.sashpos(0), 600)
             self.assertLess(anwendung.tabelle.xview()[1], 1.0)
+        finally:
+            for timer in anwendung.tk.splitlist(anwendung.tk.call("after", "info")):
+                anwendung.after_cancel(timer)
+            anwendung.destroy()
+
+    def test_tabellenueberschriften_sind_bei_begrenzter_fensterbreite_erreichbar(self):
+        tk_init = tk.Tk.__init__
+
+        def init_mit_begrenzter_breite(root, *args, **kwargs):
+            tk_init(root, *args, **kwargs)
+            root.tk.call("tk", "scaling", 1.333)
+            root.maxsize(1040, 780)
+
+        with patch.object(tk.Tk, "__init__", init_mit_begrenzter_breite):
+            anwendung = Anwendung()
+        try:
+            anwendung.update()
+            self.assertEqual(anwendung.winfo_width(), 1040)
+            self.assertLess(anwendung.tabelle.xview()[1], 1.0)
+            anwendung.tabelle.xview_moveto(1)
+            anwendung.update()
+            self.assertAlmostEqual(anwendung.tabelle.xview()[1], 1.0)
         finally:
             for timer in anwendung.tk.splitlist(anwendung.tk.call("after", "info")):
                 anwendung.after_cancel(timer)
