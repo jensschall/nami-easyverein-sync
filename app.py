@@ -320,14 +320,19 @@ class Anwendung(tk.Tk):
         self.tabelle.bind("<<TreeviewSelect>>", self.auswahl_aktualisieren)
         self.tabelle.bind("<Button-3>", self.kontextmenue_zeigen)
         schrift = tkfont.Font(root=self, font=self.style.lookup("Treeview.Heading", "font"))
+        self._tabellen_mindestbreiten = {}
+        self._tabellen_standardbreiten = {}
         for spalte, titel in self.spalten_titel.items():
             self.tabelle.heading(
                 spalte, text=titel, command=lambda key=spalte: self.tabelle_sortieren(key)
             )
-            mindestbreite = max(80, schrift.measure(titel) + 18)
+            mindestbreite = max(60, schrift.measure(titel) + 14)
             breite = max(mindestbreite, 200) if spalte == "easyverein" else mindestbreite
+            self._tabellen_mindestbreiten[spalte] = mindestbreite
+            self._tabellen_standardbreiten[spalte] = breite
             self.tabelle.column(spalte, width=breite, minwidth=mindestbreite, stretch=True)
         self.tabelle.grid(row=0, column=0, sticky="nsew")
+        self.tabelle.bind("<Configure>", lambda _event: self._tabellenbreiten_einpassen())
         tabelle_y = ttk.Scrollbar(tabellenrahmen, orient="vertical", command=self.tabelle.yview)
         tabelle_x = ttk.Scrollbar(tabellenrahmen, orient="horizontal", command=self.tabelle.xview)
         self.tabelle.configure(yscrollcommand=tabelle_y.set, xscrollcommand=tabelle_x.set)
@@ -733,6 +738,32 @@ class Anwendung(tk.Tk):
             tabelle.tag_configure(status.value, foreground=farbe)
         tabelle.tag_configure(EasyVereinStatus.NOCH_NICHT_GEPRUEFT.value, foreground="#667085")
         tabelle.tag_configure(EasyVereinStatus.NICHT_ABGEGLICHEN_INAKTIV.value, foreground="#667085")
+
+    def _tabellenbreiten_einpassen(self):
+        verfuegbar = max(1, self.tabelle.winfo_width() - 16)
+        if verfuegbar <= 1:
+            return
+        mindestgesamt = sum(self._tabellen_mindestbreiten.values())
+        standardgesamt = sum(self._tabellen_standardbreiten.values())
+        if verfuegbar >= standardgesamt:
+            breite = dict(self._tabellen_standardbreiten)
+        elif verfuegbar >= mindestgesamt:
+            breite = dict(self._tabellen_mindestbreiten)
+            rest = verfuegbar - mindestgesamt
+            zusaetzlich = {
+                spalte: self._tabellen_standardbreiten[spalte]
+                - self._tabellen_mindestbreiten[spalte]
+                for spalte in self.spalten_titel
+            }
+            insgesamt_zusaetzlich = sum(zusaetzlich.values())
+            for spalte, zuwachs in zusaetzlich.items():
+                anteil = rest * zuwachs / insgesamt_zusaetzlich if insgesamt_zusaetzlich else 0
+                breite[spalte] += round(anteil)
+        else:
+            breite = dict(self._tabellen_mindestbreiten)
+
+        for spalte, spaltenbreite in breite.items():
+            self.tabelle.column(spalte, width=spaltenbreite)
 
     def _details_leeren(self):
         for variable in self.detail_werte.values():
