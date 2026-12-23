@@ -496,7 +496,7 @@ class AnmeldungTests(unittest.TestCase):
         self.assertTrue(anwendung.datenvergleich_filter.winfo_ismapped())
         self.assertGreaterEqual(anwendung.tabelle.winfo_height(), 70)
 
-    def test_kennzahlentexte_nutzen_die_verfuegbare_breite_ohne_worttrennung(self):
+    def _kennzahlentexte_pruefen(self):
         anwendung = self.anwendung
 
         def widgets(widget):
@@ -541,8 +541,22 @@ class AnmeldungTests(unittest.TestCase):
                             label.winfo_rootx() + label.winfo_width(),
                             wert_label.winfo_rootx(), text,
                         )
-                    if breite == 1600:
-                        self.assertGreaterEqual(wraplength, schrift.measure(text), text)
+                        verfuegbar = wert_label.winfo_rootx() - label.winfo_rootx() - 4
+                    else:
+                        kopf = next(
+                            kind for kind in label.master.winfo_children()
+                            if kind.winfo_class() == "TFrame"
+                        )
+                        verfuegbar = kopf.winfo_width()
+                    self.assertGreaterEqual(wraplength, min(schrift.measure(text), verfuegbar), text)
+
+    def test_kennzahlentexte_nutzen_die_verfuegbare_breite_ohne_worttrennung(self):
+        self._kennzahlentexte_pruefen()
+
+    def test_kennzahlentexte_bei_begrenzter_fensterbreite(self):
+        self.anwendung.maxsize(1040, 780)
+        self._kennzahlentexte_pruefen()
+        self.assertEqual(self.anwendung.winfo_width(), 1040)
 
     def test_easyverein_statusfilter_unterscheidet_ungeprueft_und_nicht_abgeglichen(self):
         anwendung = self.anwendung
