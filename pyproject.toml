@@ -15,4 +15,4 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["app", "nami_service", "easyverein_service"]
+py-modules = ["app", "nami_service", "easyverein_service", "einstellungen"]

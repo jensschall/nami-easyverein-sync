@@ -4,8 +4,9 @@ from unittest.mock import MagicMock, patch
 
 from easyverein_service import (
     EasyVereinFehler, EasyVereinStatus, FeldzuordnungOhneMitglied,
-    mitgliedsnummern_laden, schluessel_speichern,
+    gruppen_laden, mitgliedsnummern_laden, schluessel_speichern,
 )
+from einstellungen import Gruppe
 
 
 BASE = "https://easyverein.com/api/v3.0"
@@ -29,6 +30,41 @@ def zuordnung(id_, nummer, feld=7):
 
 
 class EasyVereinTests(unittest.TestCase):
+    def test_konfiguriertes_feld_wird_verwendet(self):
+        session = MagicMock()
+        session.get.side_effect = [
+            seite([{"id": 7, "name": "Andere Nummer", "kind": "e"}]),
+            seite([]), seite([]),
+        ]
+        with patch("easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            mitgliedsnummern_laden("test-token", feldname="Andere Nummer")
+        self.assertEqual(session.get.call_args_list[0].kwargs["params"]["name"], "Andere Nummer")
+
+    def test_gruppen_laden_mit_paginierung_und_gleichen_namen(self):
+        session = MagicMock()
+        session.get.side_effect = [
+            seite([{"id": 2, "name": "Rover"}], f"{BASE}/member-group?page=2"),
+            seite([{"id": 1, "name": "Rover"}]),
+        ]
+        with patch("easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            result = gruppen_laden("test-token")
+        self.assertEqual(result, [Gruppe(1, "Rover"), Gruppe(2, "Rover")])
+        self.assertEqual(session.get.call_args_list[0].args[0], f"{BASE}/member-group")
+
+    def test_ungueltige_gruppen_werden_abgelehnt(self):
+        for daten in ([{"id": True, "name": "Rover"}],
+                      [{"id": 1, "name": ""}],
+                      [{"id": 1, "name": "A"}, {"id": 1, "name": "B"}]):
+            with self.subTest(daten=daten):
+                session = MagicMock()
+                session.get.return_value = seite(daten)
+                with patch("easyverein_service.requests.Session") as factory:
+                    factory.return_value.__enter__.return_value = session
+                    with self.assertRaises(EasyVereinFehler):
+                        gruppen_laden("test-token")
+
     def test_schluessel_wird_im_windows_speicher_abgelegt(self):
         with patch("easyverein_service.WinVaultKeyring") as vault:
             schluessel_speichern("test-token")
