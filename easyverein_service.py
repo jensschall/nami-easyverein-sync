@@ -1,5 +1,5 @@
 from collections import Counter, defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from enum import StrEnum
@@ -62,6 +62,183 @@ class Abgleichsergebnis:
     @property
     def referenzen_ohne_mitglied(self) -> int:
         return len(self.unzugeordnete_felder)
+
+
+@dataclass(frozen=True)
+class AnlageDaten:
+    nummer: str
+    nami_vorname: str
+    nami_nachname: str
+    vorname: str
+    nachname: str
+    anmeldename: str
+    geburtsdatum: date | None
+    eintrittsdatum: date | None
+    strasse: str
+    plz: str
+    ort: str
+    gruppen_ids: tuple[int, ...] = ()
+
+
+class AnlageFehler(EasyVereinFehler):
+    """Ein Anlagefehler mit Angabe, ob ein Schreibversuch stattgefunden hat."""
+
+    def __init__(self, meldung: str, schreibversuch: bool = False):
+        super().__init__(meldung)
+        self.schreibversuch = schreibversuch
+
+
+def _anlage_vorpruefen(
+    session: requests.Session, daten: AnlageDaten, feldname: str,
+) -> int:
+    felder, _ = _seiten(session, "custom-field", {
+        "query": "{id,name,kind}", "name": feldname, "kind": "e",
+    })
+    passende = [feld for feld in felder if feld.get("name") == feldname and feld.get("kind") == "e"]
+    if len(passende) != 1 or type(passende[0].get("id")) is not int or passende[0]["id"] <= 0:
+        raise AnlageFehler("Das individuelle Mitgliedsnummernfeld ist nicht eindeutig lesbar.")
+    feld_id = passende[0]["id"]
+    mitglieder, _ = _seiten(session, "member", {"query": "{id}"})
+    ids = set()
+    for mitglied in mitglieder:
+        id_ = mitglied.get("id")
+        if type(id_) is not int or id_ <= 0 or id_ in ids:
+            raise AnlageFehler("Die easyVerein-Mitglieder sind nicht eindeutig lesbar.")
+        ids.add(id_)
+    zuordnungen, _ = _seiten(session, "member-custom-field-assignment", {
+        "query": "{id,value,user_object,custom_field}", "custom_field": feld_id,
+    })
+    for zuordnung in zuordnungen:
+        if _referenz_id(zuordnung.get("custom_field"), "custom-field") != feld_id:
+            raise AnlageFehler("Eine Feldzuordnung verweist auf ein anderes Feld.")
+        wert = zuordnung.get("value")
+        if not isinstance(wert, str):
+            raise AnlageFehler("Eine DPSG-Nummer ist nicht lesbar.")
+        if zuordnung.get("user_object") is None:
+            raise AnlageFehler("Eine Feldzuordnung hat kein lesbares Mitglied. Bitte in easyVerein prüfen.")
+        if _referenz_id(zuordnung["user_object"], "member") not in ids:
+            raise AnlageFehler("Eine Feldzuordnung verweist auf ein nicht lesbares Mitglied.")
+        if wert.strip() == daten.nummer.strip():
+            raise AnlageFehler("Diese DPSG-Nummer ist bereits in easyVerein vorhanden.")
+    kontakte, _ = _seiten(session, "contact-details", {"query": "{id,first_name,family_name}"})
+    namen = {
+        (daten.nami_vorname.strip().casefold(), daten.nami_nachname.strip().casefold()),
+        (daten.vorname.strip().casefold(), daten.nachname.strip().casefold()),
+    }
+    kontakt_ids = set()
+    for kontakt in kontakte:
+        id_ = kontakt.get("id")
+        vorname, nachname = kontakt.get("first_name"), kontakt.get("family_name")
+        if (type(id_) is not int or id_ <= 0 or id_ in kontakt_ids
+                or not isinstance(vorname, str) or not vorname.strip()
+                or not isinstance(nachname, str) or not nachname.strip()):
+            raise AnlageFehler("Kontaktnamen sind nicht vollständig lesbar; Dublettenprüfung nicht möglich.")
+        kontakt_ids.add(id_)
+        if (vorname.strip().casefold(), nachname.strip().casefold()) in namen:
+            raise AnlageFehler("Ein Kontakt mit gleichem Vor- und Nachnamen ist bereits vorhanden.")
+    if daten.gruppen_ids:
+        gruppen, _ = _seiten(session, "member-group", {
+            "query": "{id}", "id__in": ",".join(str(id_) for id_ in daten.gruppen_ids),
+        })
+        gefundene = [gruppe.get("id") for gruppe in gruppen]
+        if (any(type(id_) is not int for id_ in gefundene)
+                or len(gefundene) != len(set(gefundene))
+                or set(gefundene) != set(daten.gruppen_ids)):
+            raise AnlageFehler("Mindestens eine ausgewählte Mitgliedergruppe ist nicht lesbar.")
+    return feld_id
+
+
+def mitglied_anlegen(
+    schluessel: str, daten: AnlageDaten, *, feldname: str = STANDARD_FELD,
+    fortschritt: Callable[[str], None] | None = None,
+) -> None:
+    """Legt nach erneuter Dublettenprüfung ein Mitglied und seine Zuordnungen an."""
+    if (not all(wert.strip() for wert in (
+            daten.nummer, daten.nami_vorname, daten.nami_nachname,
+            daten.vorname, daten.nachname, daten.anmeldename, feldname))
+            or any(type(id_) is not int or id_ <= 0 for id_ in daten.gruppen_ids)
+            or len(set(daten.gruppen_ids)) != len(daten.gruppen_ids)):
+        raise AnlageFehler("Pflichtangaben oder Gruppenzuordnungen sind ungültig.")
+    for titel, wert, maximum in (
+        ("Vorname", daten.vorname, 128), ("Nachname", daten.nachname, 128),
+        ("Straße", daten.strasse, 128), ("Postleitzahl", daten.plz, 20),
+        ("Ort", daten.ort, 100),
+    ):
+        if len(wert.strip()) > maximum:
+            raise AnlageFehler(f"{titel} darf höchstens {maximum} Zeichen enthalten.")
+    with requests.Session() as session:
+        session.headers.update({"Authorization": f"Bearer {schluessel}"})
+        try:
+            if fortschritt is not None:
+                fortschritt("Dublettenprüfung läuft …")
+            feld_id = _anlage_vorpruefen(session, daten, feldname)
+        except AnlageFehler:
+            raise
+        except (EasyVereinFehler, requests.RequestException, ValueError, KeyError) as fehler:
+            raise AnlageFehler(
+                "Die Dublettenprüfung ist fehlgeschlagen. Es wurde nichts angelegt; "
+                "bitte Verbindung und Leserechte prüfen."
+            ) from fehler
+
+        abgeschlossen: list[str] = []
+
+        def schreiben(endpunkt: str, inhalt: dict[str, Any], schritt: str, *, bulk: bool = False) -> int:
+            status = None
+            try:
+                if fortschritt is not None:
+                    fortschritt(f"easyVerein: {schritt} wird angelegt …")
+                antwort = session.post(
+                    f"{_BASE_URL}/{endpunkt}", json=inhalt, timeout=20, allow_redirects=False,
+                )
+                status = antwort.status_code
+                if status != 201:
+                    raise ValueError("Unerwarteter HTTP-Status")
+                ergebnis = antwort.json()
+                if bulk:
+                    if (not isinstance(ergebnis, list) or len(ergebnis) != 1
+                            or not isinstance(ergebnis[0], dict) or ergebnis[0].get("status") != 201
+                            or not isinstance(ergebnis[0].get("data"), dict)
+                            or ergebnis[0]["data"].get("success") is not True):
+                        raise ValueError("Ungültige Bulk-Antwort")
+                    id_ = 0
+                else:
+                    id_ = ergebnis.get("id") if isinstance(ergebnis, dict) else None
+                    if type(id_) is not int or id_ <= 0:
+                        raise ValueError("Fehlende ID")
+            except (requests.RequestException, ValueError, TypeError) as fehler:
+                erledigt = ", ".join(abgeschlossen) or "keine bestätigt"
+                hinweis = (f" HTTP {status}." if type(status) is int and 100 <= status <= 599 else "")
+                if status == 403:
+                    hinweis += " Bitte die Schreibrechte des API-Schlüssels prüfen."
+                elif status == 401:
+                    hinweis += " Bitte den API-Schlüssel prüfen."
+                raise AnlageFehler(
+                    f"Der Schritt „{schritt}“ ist fehlgeschlagen oder sein Ergebnis ist unklar. "
+                    f"{hinweis} Bestätigte Schritte: {erledigt}. Bitte vor einem erneuten Versuch "
+                    "Kontakt, Mitglied, DPSG-Nummer und Gruppen in easyVerein prüfen; "
+                    "es wurde nichts automatisch rückgängig gemacht.",
+                    schreibversuch=True,
+                ) from fehler
+            abgeschlossen.append(f"{schritt} (ID {id_})" if id_ else schritt)
+            return id_
+
+        kontakt_id = schreiben("contact-details", {
+            "first_name": daten.vorname.strip(), "family_name": daten.nachname.strip(),
+            "date_of_birth": daten.geburtsdatum.isoformat() if daten.geburtsdatum else None,
+            "street": daten.strasse.strip(), "zip": daten.plz.strip(), "city": daten.ort.strip(),
+        }, "Kontakt")
+        mitglied_id = schreiben("member", {
+            "contact_details": kontakt_id, "email_or_user_name": daten.anmeldename.strip(),
+            "join_date": daten.eintrittsdatum.isoformat() if daten.eintrittsdatum else None,
+            "is_application": False,
+        }, "Mitglied")
+        schreiben("member-custom-field-assignment/bulk-create", {"entries": [{
+            "user_object": mitglied_id, "custom_field": feld_id, "value": daten.nummer.strip(),
+        }]}, "DPSG-Nummer", bulk=True)
+        for gruppe_id in daten.gruppen_ids:
+            schreiben("member-group-assignment", {
+                "user_object": mitglied_id, "member_group": gruppe_id,
+            }, f"Gruppe {gruppe_id}")
 
 
 def schluessel_speichern(schluessel: str) -> None:

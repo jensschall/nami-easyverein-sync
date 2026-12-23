@@ -1,17 +1,22 @@
 import queue
+import threading
 import tkinter as tk
 import unittest
 from datetime import date
 from tkinter import font as tkfont
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from marshmallow import ValidationError
 from requests import HTTPError
 
-from app import Anwendung, UngespeicherteEinstellungenDialog, validierungsdetails
+from app import (
+    Anwendung, MitgliedAnlegenDialog, UngespeicherteEinstellungenDialog,
+    fenstergroesse_an_bildschirm_anpassen, validierungsdetails,
+)
 from easyverein_service import (
-    Abgleichsergebnis, EasyVereinMitglied, EasyVereinStatus, FeldzuordnungOhneMitglied,
+    Abgleichsergebnis, AnlageFehler, EasyVereinMitglied, EasyVereinStatus,
+    FeldzuordnungOhneMitglied,
 )
 from einstellungen import Einstellungen, Gruppe
 from nami_service import Mitglied, NaMiFortschritt
@@ -19,6 +24,14 @@ from vergleich import Datenvergleich, Feldvergleich, VergleichStatus
 
 
 class FehlermeldungTests(unittest.TestCase):
+    def test_dialoggroesse_beruecksichtigt_kleinen_bildschirm(self):
+        fenster = MagicMock()
+        fenster.winfo_screenwidth.return_value = 640
+        fenster.winfo_screenheight.return_value = 480
+        fenstergroesse_an_bildschirm_anpassen(fenster, 940, 700, 680, 480)
+        fenster.geometry.assert_called_once_with("600x380")
+        fenster.minsize.assert_called_once_with(600, 380)
+
     def test_validierungsfehler_zeigt_feldnamen_ohne_werte(self):
         fehler = ValidationError({
             "email": ["Ungültiger Wert: privat@example.com"],
@@ -85,6 +98,64 @@ class AnmeldungTests(unittest.TestCase):
         self.assertEqual(anwendung.laden.grid_info()["row"], anwendung.abgleich_button.grid_info()["row"])
         self.assertLess(anwendung.laden.grid_info()["column"], anwendung.abgleich_button.grid_info()["column"])
 
+    def test_textfarben_haben_ausreichenden_kontrast(self):
+        anwendung = self.anwendung
+
+        def helligkeit(farbe):
+            werte = [wert / 65535 for wert in anwendung.winfo_rgb(farbe)]
+            linear = [wert / 12.92 if wert <= 0.04045 else ((wert + 0.055) / 1.055) ** 2.4
+                      for wert in werte]
+            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+        for stil in ("Dialog.TLabel", "DialogHint.TLabel", "DialogError.TLabel",
+                     "CardSubtitle.TLabel", "Status.Neutral.TLabel", "Status.Pending.TLabel",
+                     "Status.Success.TLabel", "Status.Error.TLabel", "Accent.TButton"):
+            with self.subTest(stil=stil):
+                vordergrund = helligkeit(anwendung.style.lookup(stil, "foreground"))
+                hintergrund = helligkeit(anwendung.style.lookup(stil, "background"))
+                hell, dunkel = sorted((vordergrund, hintergrund), reverse=True)
+                self.assertGreaterEqual((hell + 0.05) / (dunkel + 0.05), 4.5)
+        fokusrand = helligkeit(anwendung.style.lookup("TEntry", "bordercolor", ("focus",)))
+        for flaeche in ("#FFFFFF", anwendung.style.lookup("TFrame", "background")):
+            hell, dunkel = sorted((fokusrand, helligkeit(flaeche)), reverse=True)
+            self.assertGreaterEqual((hell + 0.05) / (dunkel + 0.05), 3)
+
+    def test_suche_und_kontextmenue_sind_per_tastatur_erreichbar(self):
+        anwendung = self.anwendung
+        anwendung.update()
+        self.assertTrue(anwendung.bind("<Control-f>"))
+        self.assertTrue(anwendung.tabelle.bind("<Shift-F10>"))
+        self.assertEqual(anwendung._namensfilter_fokussieren(), "break")
+        self.assertIs(anwendung.focus_lastfor(), anwendung.namensfilter)
+        m = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
+        anwendung.mitglieder = [m]
+        anwendung.anzeigen()
+        anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
+        anwendung.update()
+        with patch.object(anwendung, "_kontextmenue_oeffnen") as menue:
+            self.assertEqual(anwendung.kontextmenue_tastatur(), "break")
+        menue.assert_called_once()
+        with patch.object(anwendung, "_zwischenablage_befuellen") as kopieren:
+            anwendung.zelle_kopieren()
+        kopieren.assert_called_once_with("1", "Zellinhalt in die Zwischenablage kopiert.")
+
+    def test_einstellungen_bleiben_bei_mindestgroesse_scrollbar(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen_oeffnen()
+        anwendung.einstellungen_fenster.geometry("480x360")
+        anwendung.update()
+        canvas = anwendung.einstellungen_canvas
+        self.assertGreater(canvas.bbox("all")[3], canvas.winfo_height())
+        button = anwendung.einstellungen_speichern_button
+        self.assertLessEqual(button.winfo_rooty() + button.winfo_height(),
+                             anwendung.einstellungen_fenster.winfo_rooty()
+                             + anwendung.einstellungen_fenster.winfo_height())
+        auswahl = anwendung.gruppen_auswahl["Rover"]
+        anwendung._einstellungen_fokus_sichtbar(SimpleNamespace(widget=auswahl))
+        anwendung.update_idletasks()
+        self.assertLessEqual(auswahl.winfo_rooty() + auswahl.winfo_height(),
+                             canvas.winfo_rooty() + canvas.winfo_height())
+
     def test_aktionsbereich_zeigt_keine_nami_messung(self):
         labels = []
         for widget in self.anwendung.laden.master.winfo_children():
@@ -116,6 +187,110 @@ class AnmeldungTests(unittest.TestCase):
             anwendung.update()
             kopieren.assert_called_once_with("Anna")
             self.assertIn("markierten Zeile", anwendung.meldung.get())
+
+    def test_strg_c_kopiert_zellen_aus_feldzuordnungen_ohne_mitglied(self):
+        anwendung = self.anwendung
+        tabelle = anwendung.unzugeordnet_tabelle
+        anwendung.notebook.select(1)
+        zeile = tabelle.insert("", "end", values=("zuordnung-1", "123"))
+        andere_zeile = tabelle.insert("", "end", values=("zuordnung-2", "456"))
+        tabelle.selection_set(zeile)
+        tabelle.focus_force()
+        anwendung.update()
+
+        anwendung._kopierposition = (0, 0)
+        with patch.object(tabelle, "winfo_pointerxy") as zeiger, \
+             patch.object(anwendung, "clipboard_clear"), \
+             patch.object(anwendung, "clipboard_append") as kopieren:
+            for spalte, wert, ereignis in (("#1", "zuordnung-1", "<Control-c>"),
+                                          ("#2", "123", "<Control-C>")):
+                x, y, breite, hoehe = tabelle.bbox(zeile, spalte)
+                zeiger.return_value = (tabelle.winfo_rootx() + x + breite // 2,
+                                       tabelle.winfo_rooty() + y + hoehe // 2)
+                tabelle.event_generate(ereignis)
+                anwendung.update()
+                kopieren.assert_called_with(wert)
+            tabelle.selection_set(andere_zeile)
+            tabelle.event_generate("<Control-c>")
+            anwendung.update()
+            self.assertEqual(kopieren.call_count, 2)
+            self.assertIn("markierten Zeile", anwendung.meldung.get())
+
+    def test_feldzuordnungen_filtern_und_sortieren_unabhaengig_von_mitgliedern(self):
+        anwendung = self.anwendung
+        anwendung.easy_unzugeordnet = (
+            FeldzuordnungOhneMitglied(21, "ABC123"),
+            FeldzuordnungOhneMitglied(12, "xyz456"),
+            FeldzuordnungOhneMitglied(31, ""),
+        )
+        anwendung._unzugeordnete_anzeigen()
+        tabelle = anwendung.unzugeordnet_tabelle
+
+        def werte():
+            return [tabelle.item(zeile, "values") for zeile in tabelle.get_children()]
+
+        anwendung.unzugeordnete_sortieren("id")
+        self.assertEqual([wert[0] for wert in werte()], ["12", "21", "31"])
+        anwendung.unzugeordnete_sortieren("id")
+        self.assertEqual([wert[0] for wert in werte()], ["31", "21", "12"])
+        self.assertTrue(tabelle.heading("id", "text").endswith("↓"))
+        tabelle.selection_set(tabelle.get_children()[1])
+        anwendung.unzugeordnet_filter.set("  AbC  ")
+        self.assertEqual(werte(), [("21", "ABC123")])
+        self.assertEqual(tabelle.item(tabelle.selection()[0], "values"), ("21", "ABC123"))
+        anwendung.unzugeordnet_filter.set("1")
+        self.assertEqual([wert[0] for wert in werte()], ["31", "21", "12"])
+        anwendung.unzugeordnet_filter.set("XYZ")
+        self.assertEqual(werte(), [("12", "xyz456")])
+        anwendung.unzugeordnet_filter.set("unbekannt")
+        self.assertEqual(werte(), [])
+        self.assertIn("(3)", anwendung.notebook.tab(1, "text"))
+        zuruecksetzen = next(
+            widget for widget in anwendung.unzugeordnet_suche.master.winfo_children()
+            if widget.winfo_class() == "TButton"
+        )
+        zuruecksetzen.invoke()
+        anwendung.unzugeordnete_sortieren("nummer")
+        self.assertEqual([wert[1] for wert in werte()], ["(keine Nummer)", "ABC123", "xyz456"])
+        anwendung.unzugeordnete_sortieren("nummer")
+        self.assertEqual([wert[1] for wert in werte()], ["xyz456", "ABC123", "(keine Nummer)"])
+        anwendung.filter["Name"].set("unbekannt")
+        self.assertEqual(len(werte()), 3)
+        anwendung.notebook.select(1)
+        anwendung.update()
+        anwendung._namensfilter_fokussieren()
+        self.assertIs(anwendung.focus_lastfor(), anwendung.unzugeordnet_suche)
+
+    def test_feldzuordnungen_kontextmenue_kopiert_zelle_und_zeile(self):
+        anwendung = self.anwendung
+        anwendung.notebook.select(1)
+        tabelle = anwendung.unzugeordnet_tabelle
+        erste = tabelle.insert("", "end", values=("11", "123"))
+        zweite = tabelle.insert("", "end", values=("22", "456"))
+        tabelle.selection_set(erste)
+        tabelle.focus_force()
+        anwendung.update()
+        x, y, breite, hoehe = tabelle.bbox(zweite, "#2")
+        with patch("app.tk.Menu") as menue_klasse, \
+             patch.object(anwendung, "clipboard_clear"), \
+             patch.object(anwendung, "clipboard_append") as kopieren:
+            tabelle.event_generate("<Button-3>", x=x + breite // 2, y=y + hoehe // 2)
+            anwendung.update()
+            self.assertEqual(tabelle.selection(), (zweite,))
+            befehle = {call.kwargs["label"]: call.kwargs["command"]
+                        for call in menue_klasse.return_value.add_command.call_args_list}
+            befehle["Zelle kopieren"]()
+            kopieren.assert_called_with("456")
+            befehle["Markierte Zeile kopieren"]()
+            kopieren.assert_called_with("22\t456")
+
+        with patch.object(anwendung, "_kontextmenue_oeffnen") as menue:
+            tabelle.event_generate("<Shift-F10>")
+            anwendung.update()
+            menue.assert_called_once()
+        with patch.object(anwendung, "_zwischenablage_befuellen") as kopieren:
+            anwendung.zelle_kopieren()
+        kopieren.assert_called_once_with("22", "Zellinhalt in die Zwischenablage kopiert.")
 
     def test_gespeicherte_zugangsdaten_starten_nur_einen_abruf(self):
         anwendung = self.anwendung
@@ -257,6 +432,365 @@ class AnmeldungTests(unittest.TestCase):
                              EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
                              EasyVereinStatus.NICHT_ABGEGLICHEN_INAKTIV.value,
                          ])
+
+    def test_anlage_nur_nach_abgleich_fuer_eindeutiges_aktives_mitglied(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "Rover", "Aktiv")
+        anwendung.mitglieder = [m]
+        self.assertFalse(anwendung._anlage_moeglich(m))
+        anwendung.easy_abgeglichen = True
+        self.assertTrue(anwendung._anlage_moeglich(m))
+        anwendung.mitglieder.append(Mitglied("1", "Ben", "Muster", None, "", "", "Inaktiv"))
+        self.assertFalse(anwendung._anlage_moeglich(m))
+        anwendung.mitglieder.pop()
+        anwendung.easy_status["1"] = EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN
+        self.assertFalse(anwendung._anlage_moeglich(m))
+        anwendung.easy_status.clear()
+        anwendung.anlage_gesperrt.add("1")
+        self.assertFalse(anwendung._anlage_moeglich(m))
+
+    def test_schreibfehler_setzt_abgleich_zurueck_und_sperrt_erneuten_versuch(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
+        anwendung.mitglieder = [m]
+        anwendung.easy_abgeglichen = True
+        anwendung.anzeigen()
+        anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
+        with patch("app.schluessel_laden", return_value="token"), \
+             patch("app.MitgliedAnlegenDialog", return_value=SimpleNamespace(result=(True, False))):
+            anwendung.anlage_oeffnen()
+        self.assertFalse(anwendung.easy_abgeglichen)
+        self.assertIn("1", anwendung.anlage_gesperrt)
+        self.assertFalse(anwendung._anlage_moeglich(m))
+
+    def test_anlagedialog_uebernimmt_vorschlaege_und_validiert_datum(self):
+        anwendung = self.anwendung
+        m = Mitglied(
+            "001", "Anna", "Muster", date(2012, 4, 3), "Normal", "Rover", "Aktiv",
+            eintrittsdatum=date(2020, 1, 2), strasse="Weg 1", plz="01234", ort="Ort",
+            aktive_stufen=("Wölfling", "Jungpfadfinder", "Pfadfinder", "Rover"),
+        )
+        beobachtet = []
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children() if isinstance(w, MitgliedAnlegenDialog))
+            dialog.geometry("680x480")
+            dialog.update_idletasks()
+            beobachtet.append(dialog.canvas.bbox("all")[3] > dialog.canvas.winfo_height())
+            beobachtet.append(
+                dialog.anlegen_button.winfo_rooty() + dialog.anlegen_button.winfo_height()
+                <= dialog.winfo_rooty() + dialog.winfo_height()
+            )
+            dialog._fokus_sichtbar(SimpleNamespace(widget=dialog.eingaben["ort"]))
+            dialog.update_idletasks()
+            ort = dialog.eingaben["ort"]
+            beobachtet.append(
+                ort.winfo_rooty() >= dialog.canvas.winfo_rooty()
+                and ort.winfo_rooty() + ort.winfo_height()
+                <= dialog.canvas.winfo_rooty() + dialog.canvas.winfo_height()
+                and ort.winfo_rootx() + ort.winfo_width()
+                <= dialog.canvas.winfo_rootx() + dialog.canvas.winfo_width()
+            )
+            beobachtet.append((dialog.variablen["vorname"].get(),
+                                dialog.variablen["geburtsdatum"].get(),
+                                dialog.gruppen[4].get()))
+            dialog.variablen["anmeldename"].set("anna-muster")
+            dialog.variablen["eintrittsdatum"].set("ungültig")
+            beobachtet.append(dialog.validate())
+            beobachtet.append(dialog.feldfehler["eintrittsdatum"].get())
+            beobachtet.append(dialog.focus_lastfor() == dialog.eingaben["eintrittsdatum"])
+            dialog.variablen["eintrittsdatum"].set("03.02.2021")
+            dialog.ok()
+
+        anwendung.after(50, bedienen)
+        with patch("app.mitglied_anlegen"):
+            dialog = MitgliedAnlegenDialog(anwendung, m, Einstellungen(gruppen={
+                "Wölfling": Gruppe(1, "Wölflinge"), "Jungpfadfinder": Gruppe(2, "Jupfis"),
+                "Pfadfinder": Gruppe(3, "Pfadis"), "Rover": Gruppe(4, "Rover"),
+            }), "token")
+        self.assertEqual(beobachtet, [True, True, True, ("Anna", "03.04.2012", True), False,
+                                      "Gültiges Datum als TT.MM.JJJJ eingeben.", True])
+        self.assertEqual(dialog.result, (True, True))
+        self.assertEqual(dialog.anlage_daten.nummer, "001")
+        self.assertEqual(dialog.anlage_daten.eintrittsdatum, date(2021, 2, 3))
+        self.assertEqual(dialog.anlage_daten.gruppen_ids, (1, 2, 3, 4))
+
+    def test_vorprueffehler_erhaelt_eingaben_und_erlaubt_korrektur(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
+        beobachtet = []
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children() if isinstance(w, MitgliedAnlegenDialog))
+            dialog.variablen["anmeldename"].set("test-anmeldung")
+            dialog.variablen["ort"].set("Korrigierbar")
+            dialog.ok()
+
+            def nach_fehler():
+                beobachtet.extend((dialog.winfo_exists(), dialog.variablen["ort"].get(),
+                                   dialog.status.get(), str(dialog.anlegen_button["state"])))
+                dialog.cancel()
+            dialog.after(300, nach_fehler)
+
+        anwendung.after(50, bedienen)
+        with patch("app.mitglied_anlegen", side_effect=AnlageFehler("Dublettenprüfung fehlgeschlagen")):
+            dialog = MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
+        self.assertEqual(beobachtet, [1, "Korrigierbar", "Dublettenprüfung fehlgeschlagen", "normal"])
+        self.assertIsNone(dialog.result)
+
+    def test_teilanlage_bleibt_sichtbar_und_ist_nicht_wiederholbar(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
+        beobachtet = []
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children() if isinstance(w, MitgliedAnlegenDialog))
+            dialog.variablen["anmeldename"].set("test-anmeldung")
+            dialog.ok()
+
+            def nach_fehler():
+                beobachtet.extend((dialog.status.get(), str(dialog.anlegen_button["state"]),
+                                   dialog.abbrechen_button["text"], dialog.result))
+                dialog.ok()
+                dialog.cancel()
+            dialog.after(300, nach_fehler)
+
+        anwendung.after(50, bedienen)
+        with patch("app.mitglied_anlegen", side_effect=AnlageFehler(
+                "Kontakt angelegt; Mitglied prüfen.", schreibversuch=True)) as anlegen:
+            MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
+        self.assertEqual(beobachtet, ["Kontakt angelegt; Mitglied prüfen.", "disabled",
+                                      "Schließen", (True, False)])
+        anlegen.assert_called_once()
+
+    def test_laufende_anlage_zeigt_fortschritt_und_kann_nicht_geschlossen_werden(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
+        freigabe = threading.Event()
+        self.addCleanup(freigabe.set)
+        beobachtet = []
+
+        def anlegen(_schluessel, _daten, *, feldname, fortschritt):
+            fortschritt("Dublettenprüfung läuft …")
+            freigabe.wait(3)
+            raise AnlageFehler("Prüfung fehlgeschlagen.")
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children() if isinstance(w, MitgliedAnlegenDialog))
+            dialog.variablen["anmeldename"].set("test-anmeldung")
+            dialog.ok()
+
+            def waehrenddessen():
+                dialog.cancel()
+                dialog.ok()
+                beobachtet.extend((dialog.winfo_exists(), dialog.status.get(),
+                                   str(dialog.anlegen_button["state"])))
+                freigabe.set()
+                dialog.after(300, dialog.cancel)
+            dialog.after(200, waehrenddessen)
+
+        anwendung.after(50, bedienen)
+        with patch("app.mitglied_anlegen", side_effect=anlegen) as aufruf:
+            dialog = MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
+        self.assertEqual(beobachtet, [1, "Dublettenprüfung läuft …", "disabled"])
+        aufruf.assert_called_once()
+        self.assertIsNone(dialog.result)
+
+    def test_zusaetzliche_gruppen_sind_optional_auswaehlbar(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "Rover", "Aktiv")
+        beobachtet = []
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children() if isinstance(w, MitgliedAnlegenDialog))
+            dialog._gruppen_abrufen()
+
+            def nach_abruf():
+                beobachtet.extend((dialog.gruppen[4].get(), dialog.gruppen[8].get()))
+                dialog.gruppen[8].set(True)
+                dialog.variablen["anmeldename"].set("test-anmeldung")
+                dialog.ok()
+            dialog.after(300, nach_abruf)
+
+        anwendung.after(50, bedienen)
+        with patch("app.gruppen_laden", return_value=[Gruppe(4, "Rover"), Gruppe(8, "Weitere")]), \
+             patch("app.mitglied_anlegen"):
+            dialog = MitgliedAnlegenDialog(anwendung, m, Einstellungen(gruppen={
+                "Rover": Gruppe(4, "Rover"),
+            }), "token")
+        self.assertEqual(beobachtet, [True, False])
+        self.assertEqual(dialog.anlage_daten.gruppen_ids, (4, 8))
+
+    def test_fehler_beim_gruppenladen_erhaelt_eingaben_und_erlaubt_erneuten_abruf(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
+        beobachtet = []
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children() if isinstance(w, MitgliedAnlegenDialog))
+            dialog.variablen["anmeldename"].set("test-anmeldung")
+            dialog._gruppen_abrufen()
+
+            def nach_fehler():
+                beobachtet.extend((dialog.variablen["anmeldename"].get(),
+                                   dialog.status.get(), str(dialog.gruppen_laden_button["state"])))
+                dialog.cancel()
+            dialog.after(300, nach_fehler)
+
+        anwendung.after(50, bedienen)
+        with patch("app.gruppen_laden", side_effect=RuntimeError("nicht anzeigen")):
+            MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
+        self.assertEqual(beobachtet, [
+            "test-anmeldung", "Gruppen konnten nicht geladen werden (RuntimeError).", "normal",
+        ])
+
+    def test_fehlender_hintergrundthread_laesst_dialog_bedienbar(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
+        beobachtet = []
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children() if isinstance(w, MitgliedAnlegenDialog))
+            dialog.variablen["anmeldename"].set("test-anmeldung")
+            dialog.ok()
+            beobachtet.extend((dialog.status.get(), str(dialog.anlegen_button["state"]), dialog.laeuft))
+            dialog.cancel()
+
+        anwendung.after(50, bedienen)
+        with patch("app.threading.Thread") as thread, patch("app.mitglied_anlegen") as anlegen:
+            thread.return_value.start.side_effect = RuntimeError("Thread nicht verfügbar")
+            MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
+        self.assertIn("konnte nicht gestartet", beobachtet[0])
+        self.assertEqual(beobachtet[1:], ["normal", False])
+        anlegen.assert_not_called()
+
+    def test_anlagedialog_abbrechen_startet_keine_anlage(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
+        anwendung.mitglieder = [m]
+        anwendung.easy_abgeglichen = True
+        anwendung.anzeigen()
+        anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
+        with patch("app.schluessel_laden", return_value="token"), \
+             patch("app.MitgliedAnlegenDialog", return_value=SimpleNamespace(result=None)), \
+             patch("app.threading.Thread") as thread:
+            anwendung.anlage_oeffnen()
+        thread.assert_not_called()
+
+    def test_echter_dialog_abbrechen_schreibt_nichts(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
+
+        def abbrechen():
+            dialog = next(w for w in anwendung.winfo_children() if isinstance(w, MitgliedAnlegenDialog))
+            dialog.cancel()
+
+        anwendung.after(50, abbrechen)
+        with patch("app.mitglied_anlegen") as anlegen:
+            dialog = MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
+        anlegen.assert_not_called()
+        self.assertIsNone(dialog.result)
+
+    def test_anlagedialog_bleibt_mit_groesserer_schrift_bedienbar(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "Rover", "Aktiv")
+        beobachtet = []
+        alte_schriften = {
+            stil: anwendung.style.lookup(stil, "font")
+            for stil in ("Dialog.TLabel", "DialogHint.TLabel", "TButton", "Accent.TButton")
+        }
+        for stil in alte_schriften:
+            anwendung.style.configure(stil, font=("Segoe UI", 13))
+
+        def bedienen():
+            dialog = next(w for w in anwendung.winfo_children() if isinstance(w, MitgliedAnlegenDialog))
+            dialog.geometry("680x480")
+            dialog.update_idletasks()
+            dialog._fokus_sichtbar(SimpleNamespace(widget=dialog.eingaben["ort"]))
+            dialog.update_idletasks()
+            ort = dialog.eingaben["ort"]
+            beobachtet.extend((
+                dialog.canvas.bbox("all")[3] > dialog.canvas.winfo_height(),
+                ort.winfo_rooty() >= dialog.canvas.winfo_rooty()
+                and ort.winfo_rooty() + ort.winfo_height()
+                <= dialog.canvas.winfo_rooty() + dialog.canvas.winfo_height(),
+                dialog.anlegen_button.winfo_rooty() + dialog.anlegen_button.winfo_height()
+                <= dialog.winfo_rooty() + dialog.winfo_height(),
+            ))
+            dialog.cancel()
+
+        try:
+            anwendung.after(50, bedienen)
+            MitgliedAnlegenDialog(anwendung, m, Einstellungen(), "token")
+        finally:
+            for stil, schrift in alte_schriften.items():
+                anwendung.style.configure(stil, font=schrift)
+            anwendung.update()
+        self.assertEqual(beobachtet, [True, True, True])
+
+    def test_anlage_startet_nach_bestaetigung_und_erneuert_den_abgleich(self):
+        anwendung = self.anwendung
+        m = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
+        anwendung.mitglieder = [m]
+        anwendung.easy_abgeglichen = True
+        anwendung.anzeigen()
+        anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
+        with patch("app.schluessel_laden", return_value="token"), \
+             patch("app.MitgliedAnlegenDialog", return_value=SimpleNamespace(result=(True, True))), \
+             patch.object(anwendung, "abgleichen") as abgleich, \
+             patch("app.messagebox.showinfo"):
+            anwendung.anlage_oeffnen()
+        abgleich.assert_called_once()
+        self.assertIn("1", anwendung.anlage_gesperrt)
+        self.assertFalse(anwendung.easy_abgeglichen)
+
+    def test_dialog_uebertraegt_bearbeitete_daten_ueber_simulierte_api(self):
+        anwendung = self.anwendung
+        m = Mitglied("001", "Anna", "Muster", date(2012, 4, 3), "", "", "Aktiv")
+        anwendung.mitglieder = [m]
+        anwendung.easy_abgeglichen = True
+        anwendung.anzeigen()
+        anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
+        session = MagicMock()
+
+        def seite(eintraege):
+            antwort = MagicMock(status_code=200)
+            antwort.headers = {}
+            antwort.json.return_value = {"results": eintraege, "next": None}
+            return antwort
+
+        def erstellt(daten):
+            antwort = MagicMock(status_code=201)
+            antwort.json.return_value = daten
+            return antwort
+
+        session.get.side_effect = [
+            seite([{"id": 7, "name": "DPSG Mitglieds-Nr.", "kind": "e"}]),
+            seite([]), seite([]), seite([]),
+        ]
+        session.post.side_effect = [
+            erstellt({"id": 11}), erstellt({"id": 22}),
+            erstellt([{"status": 201, "data": {"success": True}}]),
+        ]
+
+        def bestaetigen():
+            dialog = next(w for w in anwendung.winfo_children() if isinstance(w, MitgliedAnlegenDialog))
+            dialog.variablen["anmeldename"].set("anna-muster")
+            dialog.variablen["ort"].set("Musterort")
+            dialog.ok()
+
+        anwendung.after(50, bestaetigen)
+        with patch("app.schluessel_laden", return_value="token"), \
+             patch("easyverein_service.requests.Session") as factory, \
+             patch.object(anwendung, "abgleichen") as abgleich, \
+             patch("app.messagebox.showinfo"):
+            factory.return_value.__enter__.return_value = session
+            anwendung.anlage_oeffnen()
+        self.assertEqual(session.post.call_count, 3)
+        self.assertEqual(session.post.call_args_list[0].kwargs["json"]["city"], "Musterort")
+        self.assertEqual(session.post.call_args_list[0].kwargs["json"]["date_of_birth"], "2012-04-03")
+        self.assertEqual(session.post.call_args_list[2].kwargs["json"]["entries"][0]["value"], "001")
+        abgleich.assert_called_once()
 
     def test_datenvergleich_detail_und_abweichungsfilter(self):
         anwendung = self.anwendung

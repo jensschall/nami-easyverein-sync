@@ -10,8 +10,8 @@ https://dpsg.de/de/die-dpsg[Selbstdarstellung der DPSG].
 
 NaMi ist das Mitgliederverwaltungssystem der DPSG. Dieses Programm liest
 Mitglieds- und Tätigkeitsdaten aus NaMi und kann Mitgliedschaft und ausgewählte
-Mitgliedsdaten optional mit easyVerein vergleichen. Es verändert weder NaMi- noch
-easyVerein-Daten; eine Übertragung zwischen den Systemen ist nicht enthalten.
+Mitgliedsdaten optional mit easyVerein vergleichen. Aktive NaMi-Mitglieder
+können nach Prüfung einzeln in easyVerein angelegt werden. NaMi wird nicht verändert.
 
 == Voraussetzungen und Start
 
@@ -84,8 +84,10 @@ Bedarf unter *Weitere Filter anzeigen*. Standardmäßig werden aktive Mitglieder
 angezeigt; für andere Status den NaMi-Status-Filter ändern. Die
 Spaltenüberschriften sortieren die Liste. Über *Filter zurücksetzen* lassen
 sich alle Filter auf einmal entfernen.
-Mit `Strg+C` wird die Zelle unter dem Mauszeiger kopiert. Über das Kontextmenü
-der Tabelle lässt sich außerdem die markierte Zeile kopieren.
+Mit `Strg+F` wird das Suchfeld des aktuellen Tabellenreiters aktiviert.
+In beiden Tabellen kopiert `Strg+C` die Zelle unter dem Mauszeiger, wenn sie
+zur markierten Zeile gehört. Über das Kontextmenü, auch per `Umschalt+F10`,
+lassen sich eine Zelle oder die markierte Zeile kopieren.
 Beitragsart und Leiter-Tätigkeiten werden über zusätzliche NaMi-Abfragen
 ermittelt. Das Laden kann deshalb länger dauern. Nach dem Einlesen der
 Mitgliederliste zeigt der Fortschrittsbalken, wie viele Mitglieder vollständig
@@ -94,8 +96,7 @@ verfügbar.
 
 == Umfang des easyVerein-Abgleichs
 
-Der Abgleich ist nur lesend; eine Übertragung nach easyVerein ist nicht
-verfügbar. Der easyVerein-Status ergibt sich aus der DPSG-Mitgliedsnummer
+Der Abgleich ist nur lesend. Der easyVerein-Status ergibt sich aus der DPSG-Mitgliedsnummer
 und dem Status des passenden easyVerein-Eintrags.
 Der bestehende easyVerein-Abgleich berücksichtigt nur aktive Mitgliedschaften;
 `Keine aktive Mitgliedschaft gefunden` ist keine Freigabe zur Neuanlage.
@@ -183,10 +184,77 @@ Liefert easyVerein Feldzuordnungen ohne lesbare Mitgliedsreferenz, erscheinen
 sie im eigenen Tab *Feldzuordnungen ohne Mitglied*. Dort werden DPSG-Nummer
 oder `(keine Nummer)` und Feldzuordnungs-ID angezeigt. Diese Einträge sind
 keine bestätigten Mitgliedschaften; Namen und andere Mitgliedsdaten sind nicht
-bekannt. Die Daten und Zugriffsrechte sollten in easyVerein geprüft werden.
+bekannt. Die Tabelle lässt sich unabhängig von den Mitgliederfiltern nach
+Feldzuordnungs-ID oder DPSG-Nummer durchsuchen und über die Spaltenüberschriften
+sortieren. Die Zahl im Reiter zeigt weiterhin die Gesamtzahl der Feldzuordnungen.
+Die Daten und Zugriffsrechte sollten in easyVerein geprüft werden.
 Während längerer Abrufe zeigt die Oberfläche den laufenden Vorgang an.
 Bei einer ungültigen Referenz nennt die Fehlermeldung den Referenztyp und
 die Art des Formatfehlers, ohne die URL oder eine Mitglieds-ID anzuzeigen.
+
+== Mitglied in easyVerein anlegen
+
+[IMPORTANT]
+====
+*Teststatus (23.12.2026):* Der Anlageablauf wurde automatisiert mit
+simulierten API-Antworten getestet. Ein vollständiger Praxistest mit einer
+echten Neuanlage und die fachliche Freigabe stehen noch aus: Die aktuellen
+Datenbestände sind synchron und Testsysteme stehen nicht zur Verfügung.
+Der Praxistest kann erfolgen, sobald ein aktives NaMi-Mitglied tatsächlich
+in easyVerein fehlt.
+====
+
+Die Anlage ist optional und verändert easyVerein unmittelbar. Sie erfolgt
+einzeln und nur nach ausdrücklichem Auslösen. Neben den Leserechten des
+Abgleichs benötigt der API-Schlüssel Schreibrechte für Kontakte, Mitglieder,
+individuelle Mitgliederfelder und, falls ausgewählt, Mitgliedergruppen.
+Fehlende Rechte oder eine abgelehnte Anfrage werden gemeldet.
+
+. NaMi-Mitglieder laden und mit easyVerein abgleichen.
+. Ein aktives Mitglied mit eindeutiger DPSG-Nummer und ohne gefundene aktive
+  easyVerein-Mitgliedschaft auswählen. *In easyVerein anlegen* öffnen.
+. Die angezeigten NaMi-Daten und vorgeschlagenen easyVerein-Daten prüfen.
+  Vorname, Nachname und ein eindeutiger easyVerein-Anmeldename sind Pflicht;
+  der Anmeldename muss manuell eingegeben werden. Datum im Format
+  `TT.MM.JJJJ` eingeben; `JJJJ-MM-TT` wird ebenfalls akzeptiert.
+  Pflichtfeld- und Datumsfehler erscheinen direkt am betroffenen Feld.
+  Die DPSG-Nummer wird unverändert ins konfigurierte
+  individuelle Feld übernommen; die vereinsinterne Mitgliedsnummer wird
+  nicht durch dieses Programm festgelegt.
+. Die vorgeschlagenen, eindeutig konfigurierten Altersstufengruppen bei
+  Bedarf abwählen. Über *Weitere Gruppen aus easyVerein laden* können
+  zusätzliche Gruppen ausgewählt werden, ohne die Einstellungen zu ändern.
+  Fehlende oder mehrdeutige Zuordnungen werden angezeigt.
+  Die Gruppenzuordnungen werden ohne Beginndatum angelegt.
+. Erst mit *In easyVerein anlegen* im Dialog die Übertragung auslösen.
+  *Abbrechen* schreibt nichts. Der NaMi-Eintritt ist lediglich ein Vorschlag
+  für den Vereinsbeitritt; beide Daten können sich fachlich unterscheiden.
+  Ohne Eintrittsdatum oder bei künftigem Eintritt ist eine aktive
+  easyVerein-Mitgliedschaft nicht gewährleistet. Der Dialog zeigt den
+  Fortschritt der Prüfung und der einzelnen Schreibschritte.
+
+Unmittelbar vor dem Schreiben prüft das Programm alle lesbaren
+easyVerein-Mitglieder und Feldzuordnungen auf die DPSG-Nummer sowie alle
+Kontakte auf gleichen Vor- und Nachnamen, auch für den ursprünglich aus NaMi
+übernommenen Namen. Der Namensvergleich ignoriert Groß-/Kleinschreibung und
+äußere Leerzeichen. Bereits vorhandene inaktive Mitglieder, Anträge und
+Kontakte ohne Mitglied können die Anlage ebenfalls sperren. Erkennbar nicht lesbare oder
+leere Kontaktnamen, unlesbare Feldzuordnungen und unvollständige Berechtigungen
+verhindern eine zuverlässige Prüfung und damit die Anlage. Die Prüfung
+kann gleichzeitige Änderungen durch andere Personen nicht ausschließen.
+Auch die Vollständigkeit der für den Schlüssel sichtbaren Einträge lässt sich
+nicht sicher feststellen; die Leserechte müssen in easyVerein geprüft werden.
+
+Fehler bei der Prüfung vor dem Schreiben werden im offenen Dialog angezeigt;
+die Eingaben bleiben zur Korrektur erhalten. Die Anlage besteht aus mehreren
+API-Anfragen und ist nicht atomar. Bei einem
+Fehler oder Timeout können bereits Kontakt, Mitglied oder Zuordnungen angelegt
+sein. Das Programm zeigt bestätigte Schritte im Dialog an, wiederholt Schreibanfragen
+nicht automatisch und löscht keine angelegten Daten. Für dieses Mitglied
+ist ein weiterer Versuch bis zum Programmende gesperrt. Vor einem erneuten
+Versuch nach einem Neustart den Zustand in easyVerein manuell prüfen und
+gegebenenfalls vervollständigen. Nach erfolgreicher Anlage startet das
+Programm den lesenden Abgleich erneut.
 
 == Einstellungen und Stufenzuordnung
 
@@ -209,8 +277,8 @@ eine geänderte Stufenzuordnung setzt den letzten Abgleich zurück und wird beim
 nächsten Abgleich verwendet.
 Beim Schließen mit ungespeicherten Änderungen können diese gespeichert oder
 verworfen werden; alternativ lässt sich das Schließen abbrechen.
-Die Gruppenzuordnungen werden für den lesenden Stufenvergleich verwendet;
-Änderungen in easyVerein finden nicht statt.
+Die Gruppenzuordnungen werden für den lesenden Stufenvergleich und als
+Vorschläge im Anlagedialog verwendet.
 
 == Nutzung und Datenschutz
 
@@ -226,7 +294,7 @@ Arbeitsspeicher; sie werden nicht als Datei gespeichert. Die Verbindung zu
 NaMi wird nach dem Abruf beendet. Nur Daten anzeigen, für die eine
 Berechtigung besteht.
 
-Eine Neuanlage von Mitgliedern und ein Dateiexport sind nicht enthalten.
+Ein Dateiexport ist nicht enthalten.
 
 == Lizenz
 
