@@ -11,3 +11,4 @@ dist/
 .env.*
 *.log
 einstellungen.json
+/tmp*.tmp

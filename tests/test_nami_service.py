@@ -2,13 +2,15 @@ import unittest
 from datetime import date
 from itertools import count
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from marshmallow import ValidationError
 from pynami.constants import DEFAULT_PARAMS
 from requests.exceptions import RequestException
 
-from nami_service import (
-    Mitglied, NaMiFortschritt, filtern, ist_leiter, mitglieder_laden, stufen,
+from nami_easyverein_sync.nami_service import (
+    Mitglied, NaMiFortschritt, _mitgliederseite, filtern, ist_leiter, mitglieder_laden,
+    mitglied_aktualisieren, stufen,
     zugangsdaten_laden, zugangsdaten_speichern,
 )
 
@@ -64,8 +66,59 @@ class FakeNaMi:
 
 
 class NaMiServiceTests(unittest.TestCase):
+    def test_ausgewaehlte_felder_schreiben_und_andere_erhalten(self):
+        mitglied = Mitglied(
+            "123", "Anna", "Muster", date(2012, 4, 3), "", "", "Aktiv",
+            eintrittsdatum=date(2020, 1, 1), strasse="A 1", plz="12345", ort="Ort", id=9,
+        )
+        daten = {
+            "id": 9, "mitgliedsNummer": 123, "status": "Aktiv", "version": 2,
+            "vorname": "Anna", "nachname": "Muster", "geburtsDatum": "2012-04-03 00:00:00",
+            "eintrittsdatum": "2020-01-01 00:00:00", "strasse": "A 1",
+            "plz": "12345", "ort": "Ort", "telefon1": "012345",
+        }
+        nami = MagicMock()
+        nami.grpId = 12
+        nami.s.get.return_value = daten
+        nami._check_response.side_effect = lambda antwort: antwort
+        request = nami.s.request
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
+            mitglied_aktualisieren("123", "pass", mitglied, {"vorname": "Anne", "geburtsdatum": None})
+        inhalt = request.call_args.kwargs["json"]
+        self.assertEqual(inhalt["vorname"], "Anne")
+        self.assertIsNone(inhalt["geburtsDatum"])
+        self.assertEqual(inhalt["telefon1"], "012345")
+        self.assertEqual(inhalt["version"], 2)
+        self.assertEqual(request.call_args.args[0], "PUT")
+
+    def test_zwischenzeitliche_aenderung_verhindert_schreibzugriff(self):
+        mitglied = Mitglied("123", "Anna", "Muster", None, "", "", "Aktiv", id=9)
+        nami = MagicMock()
+        nami.grpId = 12
+        nami.s.get.return_value = {
+            "id": 9, "mitgliedsNummer": 123, "status": "Aktiv", "version": 2,
+            "vorname": "Anders", "nachname": "Muster", "geburtsDatum": None,
+            "eintrittsdatum": None, "strasse": "", "plz": "", "ort": "",
+        }
+        nami._check_response.side_effect = lambda antwort: antwort
+        request = nami.s.request
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
+            with self.assertRaisesRegex(ValueError, "geändert"):
+                mitglied_aktualisieren("123", "pass", mitglied, {"vorname": "Anne"})
+        request.assert_not_called()
+
+    def test_suche_mit_leerem_geburtsdatum_erneut_lesen(self):
+        nami = MagicMock()
+        nami.grpId = 12
+        nami.search_all.side_effect = ValidationError({0: {"entries_geburtsDatum": ["null"]}})
+        nami.s.get.return_value = [{"id": 9, "entries_id": 9, "entries_geburtsDatum": None}]
+        nami._check_response.side_effect = lambda antwort: antwort
+        ergebnis = _mitgliederseite(nami, 1, 0)
+        self.assertEqual(ergebnis[0].id, 9)
+        self.assertIsNone(ergebnis[0].geburtsDatum)
+
     def test_zugangsdaten_werden_zusammen_gespeichert_und_geladen(self):
-        with patch("nami_service.WinVaultKeyring") as vault:
+        with patch("nami_easyverein_sync.nami_service.WinVaultKeyring") as vault:
             zugangsdaten_speichern(" 00123 ", " passwort ")
             service, user, daten = vault.return_value.set_password.call_args.args
             vault.return_value.get_password.return_value = daten
@@ -73,7 +126,7 @@ class NaMiServiceTests(unittest.TestCase):
             vault.return_value.get_password.assert_called_once_with(service, user)
 
     def test_zugangsdaten_fehlend_oder_beschaedigt(self):
-        with patch("nami_service.WinVaultKeyring") as vault:
+        with patch("nami_easyverein_sync.nami_service.WinVaultKeyring") as vault:
             vault.return_value.get_password.return_value = None
             self.assertIsNone(zugangsdaten_laden())
             for daten in ('{}', '{"nummer":"123","passwort":""}', '[]', 'invalid'):
@@ -88,7 +141,8 @@ class NaMiServiceTests(unittest.TestCase):
 
     def test_paginierung_und_abmeldung(self):
         nami = FakeNaMi({})
-        with patch("nami_service.NaMi", return_value=nami):
+        nami.seiten[1][0].status = "Aktiv"
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
             mitglieder = mitglieder_laden("123", "passwort")
         self.assertEqual([m.nummer for m in mitglieder], ["101", "102"])
         self.assertEqual(mitglieder[0].geburtsdatum, date(2012, 4, 3))
@@ -101,12 +155,78 @@ class NaMiServiceTests(unittest.TestCase):
         self.assertTrue(nami.abgemeldet)
         self.assertEqual(DEFAULT_PARAMS, {"page": 1, "start": 0, "limit": 10000})
 
+    def test_inaktive_und_unbekannte_status_werden_ohne_detailabruf_ausgeschlossen(self):
+        nami = FakeNaMi({})
+        nami.seiten = [[eintrag(1, " aktiv "), eintrag(2, "Inaktiv")],
+                       [eintrag(3, ""), eintrag(4, "Unbekannt")], []]
+        fortschritte = []
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
+            mitglieder = mitglieder_laden("123", "passwort", fortschritt=fortschritte.append)
+        self.assertEqual([m.nummer for m in mitglieder], ["101"])
+        self.assertEqual(nami.detailabrufe, [1])
+        self.assertEqual(fortschritte, [NaMiFortschritt(0, 1), NaMiFortschritt(1, 1)])
+
+    def test_nur_inaktive_mitglieder_ergeben_leere_liste(self):
+        nami = FakeNaMi({})
+        nami.seiten = [[eintrag(2, "Inaktiv")], []]
+        fortschritte = []
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
+            mitglieder = mitglieder_laden("123", "passwort", fortschritt=fortschritte.append)
+        self.assertEqual(mitglieder, [])
+        self.assertEqual(nami.detailabrufe, [])
+        self.assertEqual(fortschritte, [NaMiFortschritt(0, 0)])
+
+    def test_inaktive_dublette_sperrt_gezielten_abruf_und_markiert_aktives_mitglied(self):
+        def fake():
+            nami = FakeNaMi({})
+            duplikat = eintrag(2, "Inaktiv")
+            duplikat.mitgliedsNummer = 101
+            nami.seiten = [[eintrag(1)], [duplikat], []]
+            return nami
+
+        nami = fake()
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
+            mitglieder = mitglieder_laden("123", "passwort")
+        self.assertEqual([mitglied.nummer for mitglied in mitglieder], ["101"])
+        self.assertTrue(mitglieder[0].nummer_mehrfach)
+        self.assertEqual(nami.detailabrufe, [1])
+        nami = fake()
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
+            with self.assertRaisesRegex(ValueError, "nicht eindeutig"):
+                mitglieder_laden("123", "passwort", zielnummer="101")
+        self.assertEqual(nami.detailabrufe, [])
+
+    def test_einzelmitglied_laedt_details_nur_fuer_treffer_auf_allen_seiten(self):
+        nami = FakeNaMi({})
+        nami.seiten = [[eintrag(i) for i in range(3, 53)],
+                       [eintrag(1)] + [eintrag(i) for i in range(53, 103)], []]
+        messungen = []
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
+            mitglieder = mitglieder_laden("123", "passwort", zielnummer="101", messung=messungen.append)
+        self.assertEqual([m.nummer for m in mitglieder], ["101"])
+        self.assertEqual(nami.detailabrufe, [1])
+        self.assertEqual(messungen[0].mitgliedersuche.anzahl, 3)
+        self.assertEqual(messungen[0].mitgliederdetails.anzahl, 1)
+        self.assertEqual(messungen[0].taetigkeitslisten.anzahl, 1)
+
+    def test_einzelmitglied_findet_doppelte_nummern_auch_auf_folgeseiten(self):
+        nami = FakeNaMi({})
+        duplikat = eintrag(2)
+        duplikat.mitgliedsNummer = 101
+        nami.seiten = [[eintrag(1)], [duplikat], []]
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
+            with self.assertRaisesRegex(ValueError, "nicht eindeutig"):
+                mitglieder_laden("123", "passwort", zielnummer="101")
+        self.assertEqual(nami.detailabrufe, [])
+        self.assertEqual(len(nami.abrufe), 3)
+
     def test_fortschritt_und_aggregierte_messung_fuer_alle_seiten(self):
         nami = FakeNaMi({})
+        nami.seiten[1][0].status = "Aktiv"
         fortschritte = []
         messungen = []
-        with patch("nami_service.NaMi", return_value=nami), \
-             patch("nami_service.perf_counter", side_effect=count()):
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami), \
+             patch("nami_easyverein_sync.nami_service.perf_counter", side_effect=count()):
             mitglieder = mitglieder_laden(
                 "nummer", "passwort", fortschritt=fortschritte.append, messung=messungen.append
             )
@@ -126,9 +246,10 @@ class NaMiServiceTests(unittest.TestCase):
 
     def test_fehler_meldet_teilmessung_ohne_falschen_fortschritt(self):
         nami = FakeNaMi({})
+        nami.seiten[1][0].status = "Aktiv"
         fortschritte = []
         messungen = []
-        with patch("nami_service.NaMi", return_value=nami), \
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami), \
              patch.object(nami.s, "get", side_effect=RequestException("vertrauliche Antwort")):
             with self.assertRaises(RequestException):
                 mitglieder_laden(
@@ -145,7 +266,7 @@ class NaMiServiceTests(unittest.TestCase):
         nami.seiten = [[]]
         fortschritte = []
         messungen = []
-        with patch("nami_service.NaMi", return_value=nami):
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
             mitglieder = mitglieder_laden(
                 "nummer", "passwort", fortschritt=fortschritte.append, messung=messungen.append
             )
@@ -157,7 +278,7 @@ class NaMiServiceTests(unittest.TestCase):
     def test_doppelte_seite_wird_als_fehler_gemeldet(self):
         nami = FakeNaMi({})
         nami.seiten = [[eintrag(1)], [eintrag(1)]]
-        with patch("nami_service.NaMi", return_value=nami):
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
             with self.assertRaisesRegex(ValueError, "doppelte"):
                 mitglieder_laden("123", "passwort")
         self.assertTrue(nami.abgemeldet)
@@ -166,7 +287,7 @@ class NaMiServiceTests(unittest.TestCase):
     def test_fehler_beim_detailabruf_wird_gemeldet(self):
         nami = FakeNaMi({})
         with patch.object(nami.s, "get", side_effect=RequestException("Detailabruf fehlgeschlagen")):
-            with patch("nami_service.NaMi", return_value=nami):
+            with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
                 with self.assertRaisesRegex(RequestException, "Detailabruf fehlgeschlagen"):
                     mitglieder_laden("123", "passwort")
         self.assertTrue(nami.abgemeldet)
@@ -174,7 +295,7 @@ class NaMiServiceTests(unittest.TestCase):
     def test_fehlende_beitragsart_wird_gemeldet(self):
         nami = FakeNaMi({})
         with patch.object(nami.s, "get", return_value={}):
-            with patch("nami_service.NaMi", return_value=nami):
+            with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
                 with self.assertRaises(KeyError):
                     mitglieder_laden("123", "passwort")
 
@@ -187,7 +308,7 @@ class NaMiServiceTests(unittest.TestCase):
                 del daten["ort"]
             return daten
         nami.s.get = get
-        with patch("nami_service.NaMi", return_value=nami):
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
             mitglieder = mitglieder_laden("123", "passwort")
         self.assertIn("ort", mitglieder[0].unbekannte_felder)
         self.assertNotIn("strasse", mitglieder[0].unbekannte_felder)
@@ -284,7 +405,7 @@ class NaMiServiceTests(unittest.TestCase):
             return nami.get_detail(url, params)
         nami.s.get = get
         messungen = []
-        with patch("nami_service.NaMi", return_value=nami):
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
             mitglied = mitglieder_laden("123", "passwort", messung=messungen.append)[0]
         self.assertEqual(mitglied.aktive_stufen, ("Wölfling", "Jungpfadfinder"))
         self.assertEqual(stufen(mitglied), ("Wölflinge", "Jungpfadfinder", "Leiter"))
@@ -298,7 +419,7 @@ class NaMiServiceTests(unittest.TestCase):
                           [] if url.endswith("/flist") else {
                               "beitragsart": "Normal", "eintrittsdatum": None, "strasse": None,
                           }):
-            with patch("nami_service.NaMi", return_value=nami):
+            with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
                 mitglied = mitglieder_laden("123", "passwort")[0]
         self.assertIsNone(mitglied.eintrittsdatum)
         self.assertEqual((mitglied.strasse, mitglied.plz, mitglied.ort), ("", "", ""))

@@ -1,10 +1,11 @@
 import unittest
+from dataclasses import replace
 from datetime import date
 
-from easyverein_service import EasyVereinMitglied
-from einstellungen import Gruppe
-from nami_service import Mitglied
-from vergleich import VergleichStatus, daten_vergleichen
+from nami_easyverein_sync.easyverein_service import EasyVereinMitglied
+from nami_easyverein_sync.einstellungen import Gruppe
+from nami_easyverein_sync.nami_service import Mitglied
+from nami_easyverein_sync.vergleich import VergleichStatus, daten_vergleichen
 
 
 def mitglieder():
@@ -25,6 +26,47 @@ def mitglieder():
 
 
 class VergleichTests(unittest.TestCase):
+    def test_leiter_vergleicht_nur_leitergruppe_und_weiterhin_personendaten(self):
+        nami, easy, gruppen = mitglieder()
+        gruppen["Leiter"] = Gruppe(5, "Leitung")
+        for leiter in (
+            replace(nami, leiter=True),
+            replace(nami, stufe="Leiter"),
+            replace(nami, aktive_stufen=("Leiter", "Unbekannt")),
+        ):
+            with self.subTest(leiter=leiter):
+                ergebnis = daten_vergleichen(leiter, replace(easy, vorname="Anne"), gruppen)
+                stufen = [feld for feld in ergebnis.felder if feld.titel.startswith("Stufe: ")]
+                self.assertEqual([(feld.titel, feld.ergebnis) for feld in stufen],
+                                 [("Stufe: Leiter", "Abweichung")])
+                self.assertEqual(next(f for f in ergebnis.felder if f.titel == "Vorname").ergebnis,
+                                 "Abweichung")
+                self.assertNotIn("Unbekannte NaMi-Stufe", [feld.titel for feld in ergebnis.felder])
+                vorhanden = daten_vergleichen(leiter, replace(easy, gruppen_ids=frozenset({5, 99})),
+                                              gruppen)
+                self.assertEqual(vorhanden.status, VergleichStatus.GLEICH)
+
+    def test_leitergruppe_nicht_konfiguriert_oder_mehrdeutig_ist_nicht_pruefbar(self):
+        nami, easy, gruppen = mitglieder()
+        nami = replace(nami, leiter=True)
+        for zuordnung, unlesbar in (
+            (gruppen, frozenset()),
+            ({**gruppen, "Leiter": Gruppe(1, "Wölflinge")}, frozenset()),
+            ({**gruppen, "Leiter": Gruppe(5, "Leitung")}, frozenset({5})),
+        ):
+            with self.subTest(gruppen=zuordnung, unlesbar=unlesbar):
+                ergebnis = daten_vergleichen(nami, easy, zuordnung, unlesbar)
+                stufe = next(feld for feld in ergebnis.felder if feld.titel == "Stufe: Leiter")
+                self.assertEqual(stufe.ergebnis, "Nicht prüfbar")
+                self.assertTrue(stufe.grund)
+
+    def test_leitergruppe_ist_bei_nichtleitern_nicht_teil_des_vergleichs(self):
+        nami, easy, gruppen = mitglieder()
+        gruppen["Leiter"] = Gruppe(5, "Leitung")
+        ergebnis = daten_vergleichen(nami, replace(easy, gruppen_ids=frozenset({1, 4, 5, 99})), gruppen)
+        self.assertEqual(ergebnis.status, VergleichStatus.GLEICH)
+        self.assertNotIn("Stufe: Leiter", [feld.titel for feld in ergebnis.felder])
+
     def test_gleiche_werte_stufen_und_unbeteiligte_gruppe(self):
         nami, easy, gruppen = mitglieder()
         ergebnis = daten_vergleichen(nami, easy, gruppen)

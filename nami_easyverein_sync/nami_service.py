@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -7,14 +8,24 @@ from functools import partial
 from time import perf_counter
 
 from keyring.backends.Windows import WinVaultKeyring
+from marshmallow import ValidationError, fields
 from pynami.constants import DEFAULT_PARAMS, URLS
 from pynami.nami import NaMi
 from pynami.schemas.activity import ActivitySchema, SearchActivitySchema
-from pynami.schemas.mgl import MitgliedSchema
+from pynami.schemas.mgl import MitgliedSchema, SearchMitgliedSchema
 
 
 _SERVICE = "NaMi-Mitgliederliste"
 _USER = "NaMi-Anmeldung"
+
+
+class _MitgliedSchemaMitLeerenDaten(MitgliedSchema):
+    geburtsDatum = fields.Date(allow_none=True)
+    eintrittsdatum = fields.Date(allow_none=True)
+
+
+class _SuchSchemaMitLeeremGeburtsdatum(SearchMitgliedSchema):
+    entries_geburtsDatum = fields.Date(attribute="geburtsDatum", allow_none=True)
 
 
 def zugangsdaten_speichern(nummer: str, passwort: str) -> None:
@@ -55,6 +66,8 @@ class Mitglied:
     ort: str = ""
     aktive_stufen: tuple[str, ...] = ()
     unbekannte_felder: frozenset[str] = frozenset()
+    id: int | None = None
+    nummer_mehrfach: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,6 +106,84 @@ def _anfrage_messen(messung: AnfrageMessung | None) -> Generator[None, None, Non
 
 def _text(value: object) -> str:
     return "" if value is None else str(value).strip()
+
+
+def _mitgliederseite(nami: NaMi, page: int, start: int):
+    try:
+        return nami.search_all(page=page, start=start, limit=500)
+    except ValidationError as fehler:
+        meldungen = fehler.messages
+        if not isinstance(meldungen, dict) or not any(
+            isinstance(meldung, dict) and "entries_geburtsDatum" in meldung
+            for meldung in meldungen.values()
+        ):
+            raise
+        url = URLS["SEARCH_ALL"].format(gruppierung=nami.grpId)
+        antwort = nami._check_response(nami.s.get(
+            url, params={"page": page, "start": start, "limit": 500},
+        ))
+        return _SuchSchemaMitLeeremGeburtsdatum().load(antwort, many=True)
+
+
+_SCHREIBFELDER = {
+    "vorname": "vorname", "nachname": "nachname", "geburtsdatum": "geburtsDatum",
+    "eintrittsdatum": "eintrittsdatum", "strasse": "strasse", "plz": "plz", "ort": "ort",
+}
+
+
+def mitglied_aktualisieren(
+    nummer: str, passwort: str, erwartet: Mitglied, aenderungen: dict[str, str | date | None],
+) -> None:
+    """Aktualisiert ausgewählte Felder nach erneuter Prüfung des NaMi-Datensatzes."""
+    if (type(erwartet.id) is not int or erwartet.id <= 0 or not aenderungen
+            or not set(aenderungen).issubset(_SCHREIBFELDER)):
+        raise ValueError("NaMi-Mitglied oder ausgewählte Felder sind ungültig.")
+    for feld, wert in aenderungen.items():
+        if feld in ("geburtsdatum", "eintrittsdatum"):
+            if wert is not None and type(wert) is not date:
+                raise ValueError("Ein NaMi-Datum ist ungültig.")
+        elif not isinstance(wert, str):
+            raise ValueError("Ein NaMi-Textfeld ist ungültig.")
+        if feld in erwartet.unbekannte_felder:
+            raise ValueError("Ein ausgewähltes NaMi-Feld ist nicht lesbar.")
+    nami = NaMi(config={})
+    nami.s.request = partial(nami.s.request, timeout=20)
+    angemeldet = False
+    try:
+        DEFAULT_PARAMS.clear()
+        DEFAULT_PARAMS.update(page=1, start=0, limit=10000)
+        nami.auth(username=nummer, password=passwort)
+        angemeldet = True
+        url = URLS["GETMGL"].format(gruppierung=nami.grpId, mitglied=erwartet.id)
+        daten = nami._check_response(nami.s.get(url))
+        objekt = _MitgliedSchemaMitLeerenDaten().load(daten)
+        if (getattr(objekt, "id", None) != erwartet.id
+                or _text(getattr(objekt, "mitgliedsNummer", None)) != erwartet.nummer
+                or _text(getattr(objekt, "status", None)).casefold() != "aktiv"
+                or type(getattr(objekt, "version", None)) is not int):
+            raise ValueError("Das NaMi-Mitglied ist nicht mehr eindeutig und aktiv lesbar.")
+        for feld, attribut in _SCHREIBFELDER.items():
+            if feld in erwartet.unbekannte_felder:
+                continue
+            if not hasattr(objekt, attribut):
+                raise ValueError("Die NaMi-Daten sind nicht vollständig lesbar.")
+            aktuell, vorher = getattr(objekt, attribut), getattr(erwartet, feld)
+            if feld not in ("geburtsdatum", "eintrittsdatum"):
+                aktuell = _text(aktuell)
+            if aktuell != vorher:
+                raise ValueError("Die NaMi-Daten haben sich seit der Vorschau geändert.")
+        for feld, wert in aenderungen.items():
+            setattr(objekt, _SCHREIBFELDER[feld], wert)
+        inhalt = _MitgliedSchemaMitLeerenDaten().dump(objekt)
+        nami._check_response(nami.s.request("PUT", url, json=inhalt))
+    finally:
+        DEFAULT_PARAMS.clear()
+        DEFAULT_PARAMS.update(page=1, start=0, limit=10000)
+        try:
+            if angemeldet:
+                nami.logout()
+        finally:
+            nami.s.close()
 
 
 def stufen(mitglied: Mitglied) -> tuple[str, ...]:
@@ -167,8 +258,9 @@ def mitglieder_laden(
     nummer: str, passwort: str, *,
     fortschritt: Callable[[NaMiFortschritt], None] | None = None,
     messung: Callable[[NaMiLadeStatistik], None] | None = None,
+    zielnummer: str | None = None,
 ) -> list[Mitglied]:
-    """Lädt und normalisiert die Mitglieder der angemeldeten NaMi-Gruppierung."""
+    """Lädt aktive Mitglieder; bei Zielnummer nur passende Detail- und Tätigkeitsdaten."""
     nami = NaMi(config={})
     nami.s.request = partial(nami.s.request, timeout=20)
     angemeldet = False
@@ -185,19 +277,29 @@ def mitglieder_laden(
         start = 0
         heute = date.today()
         suchergebnisse = []
+        nummern: Counter[str] = Counter()
         while True:
             DEFAULT_PARAMS.clear()
             with _anfrage_messen(statistik.mitgliedersuche):
-                eintraege = nami.search_all(page=page, start=start, limit=500)
+                eintraege = _mitgliederseite(nami, page, start)
             if not eintraege:
                 break
             for eintrag in eintraege:
                 if eintrag.id is None or eintrag.id in ids:
                     raise ValueError("NaMi lieferte doppelte oder fehlende Mitglieds-IDs.")
                 ids.add(eintrag.id)
-            suchergebnisse.extend(eintraege)
+                mitgliedsnummer = _text(eintrag.mitgliedsNummer)
+                if mitgliedsnummer:
+                    nummern[mitgliedsnummer] += 1
+            suchergebnisse.extend(
+                eintrag for eintrag in eintraege
+                if _text(eintrag.status).casefold() == "aktiv"
+                and (zielnummer is None or _text(eintrag.mitgliedsNummer) == zielnummer)
+            )
             start += len(eintraege)
             page += 1
+        if zielnummer is not None and nummern[zielnummer] > 1:
+            raise ValueError("Das NaMi-Mitglied ist nicht eindeutig lesbar.")
         gesamt = len(suchergebnisse)
         if fortschritt is not None:
             fortschritt(NaMiFortschritt(0, gesamt))
@@ -238,7 +340,8 @@ def mitglieder_laden(
                 ) | (frozenset({"aktive_stufen"}) if any(
                     taetigkeit == 1 and untergliederung is None
                     for taetigkeit, untergliederung in taetigkeiten
-                ) else frozenset()),
+                ) else frozenset()), id=eintrag.id,
+                nummer_mehrfach=nummern[_text(eintrag.mitgliedsNummer)] > 1,
             ))
             if fortschritt is not None:
                 fortschritt(NaMiFortschritt(len(mitglieder), gesamt))

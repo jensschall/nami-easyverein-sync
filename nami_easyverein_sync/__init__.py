@@ -1,0 +1,1 @@
+"""NaMi-easyVerein-Synchronisation."""

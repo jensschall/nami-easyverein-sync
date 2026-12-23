@@ -5,9 +5,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 
-PFAD = Path(__file__).resolve().parent / "einstellungen.json"
+PFAD = Path(__file__).resolve().parent.parent / "einstellungen.json"
 STANDARD_FELD = "DPSG Mitglieds-Nr."
 STUFEN = ("Wölfling", "Jungpfadfinder", "Pfadfinder", "Rover")
+GRUPPEN_ZUORDNUNGEN = (*STUFEN, "Leiter")
 
 
 @dataclass(frozen=True)
@@ -29,7 +30,7 @@ def _pruefen(daten: object) -> Einstellungen:
     gruppen = daten["gruppen"]
     if not isinstance(feldname, str) or not feldname.strip() or feldname != feldname.strip():
         raise ValueError("Der Name des Mitgliedsnummernfelds ist ungültig.")
-    if not isinstance(gruppen, dict) or not set(gruppen).issubset(STUFEN):
+    if not isinstance(gruppen, dict) or not set(gruppen).issubset(GRUPPEN_ZUORDNUNGEN):
         raise ValueError("Die Stufenzuordnung ist ungültig.")
     ergebnis = {}
     for stufe, gruppe in gruppen.items():
