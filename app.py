@@ -274,6 +274,7 @@ class Anwendung(tk.Tk):
         inhalt = ttk.Panedwindow(hauptbereich, orient="horizontal")
         inhalt.pack(fill="both", expand=True, pady=(0, 10))
         listenbereich = ttk.Frame(inhalt, style="App.TFrame", padding=(0, 0, 8, 0))
+        details_mindestbreite = 280
         details = ttk.LabelFrame(
             inhalt, text="Mitgliederdetails", style="Card.TLabelframe", padding=(12, 8), width=330
         )
@@ -333,6 +334,25 @@ class Anwendung(tk.Tk):
             self.tabelle.column(spalte, width=breite, minwidth=mindestbreite, stretch=True)
         self.tabelle.grid(row=0, column=0, sticky="nsew")
         self.tabelle.bind("<Configure>", lambda _event: self._tabellenbreiten_einpassen())
+
+        def tabellenlayout_initialisieren(_event):
+            self.tabelle.unbind("<Map>")
+
+            def listenbereich_einpassen():
+                fehlende_breite = (
+                    sum(self._tabellen_mindestbreiten.values()) + 16 - self.tabelle.winfo_width()
+                )
+                aktuelle_position = inhalt.sashpos(0)
+                zielposition = min(
+                    aktuelle_position + fehlende_breite,
+                    inhalt.winfo_width() - details_mindestbreite,
+                )
+                if zielposition > aktuelle_position:
+                    inhalt.sashpos(0, zielposition)
+
+            self.after_idle(listenbereich_einpassen)
+
+        self.tabelle.bind("<Map>", tabellenlayout_initialisieren)
         tabelle_y = ttk.Scrollbar(tabellenrahmen, orient="vertical", command=self.tabelle.yview)
         tabelle_x = ttk.Scrollbar(tabellenrahmen, orient="horizontal", command=self.tabelle.xview)
         self.tabelle.configure(yscrollcommand=tabelle_y.set, xscrollcommand=tabelle_x.set)
@@ -383,7 +403,7 @@ class Anwendung(tk.Tk):
             detail_inhalt,
             text="Wählen Sie ein Mitglied aus der Liste aus, um NaMi-Daten und den "
                  "easyVerein-Abgleich zu sehen.",
-            style="Subtitle.TLabel", wraplength=280, justify="left",
+            style="Subtitle.TLabel", wraplength=details_mindestbreite, justify="left",
         )
         self.detail_leer.pack(anchor="w", fill="x", pady=(8, 0))
         self.detail_nami = ttk.LabelFrame(

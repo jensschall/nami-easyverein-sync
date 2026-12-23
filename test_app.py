@@ -643,6 +643,39 @@ class AnmeldungTests(unittest.TestCase):
                 )
         self.assertAlmostEqual(anwendung.tabelle.xview()[1], 1.0)
 
+    def test_tabellenueberschriften_bei_groesserer_schrift_und_manueller_aufteilung(self):
+        tk_init = tk.Tk.__init__
+        design_einrichten = Anwendung._design_einrichten
+
+        def init_mit_skalierung(root, *args, **kwargs):
+            tk_init(root, *args, **kwargs)
+            root.tk.call("tk", "scaling", 1.333)
+
+        def design_mit_groesserer_schrift(root):
+            design_einrichten(root)
+            root.style.configure("Treeview.Heading", font=("Segoe UI", 12, "bold"))
+
+        with patch.object(tk.Tk, "__init__", init_mit_skalierung), \
+             patch.object(Anwendung, "_design_einrichten", design_mit_groesserer_schrift):
+            anwendung = Anwendung()
+        try:
+            anwendung.update()
+            self.assertAlmostEqual(anwendung.tabelle.xview()[1], 1.0)
+            inhalt = anwendung.notebook.master.master
+            inhalt.sashpos(0, 600)
+            anwendung.update()
+            self.assertLess(anwendung.tabelle.xview()[1], 1.0)
+            anwendung.notebook.select(1)
+            anwendung.update()
+            anwendung.notebook.select(0)
+            anwendung.update()
+            self.assertEqual(inhalt.sashpos(0), 600)
+            self.assertLess(anwendung.tabelle.xview()[1], 1.0)
+        finally:
+            for timer in anwendung.tk.splitlist(anwendung.tk.call("after", "info")):
+                anwendung.after_cancel(timer)
+            anwendung.destroy()
+
     def test_tabellenhinweis_passt_sich_der_fensterbreite_an(self):
         anwendung = self.anwendung
         for groesse in ("1320x780", "1040x680"):
