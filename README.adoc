@@ -9,8 +9,8 @@ organisiert. Weitere Informationen bietet die offizielle
 https://dpsg.de/de/die-dpsg[Selbstdarstellung der DPSG].
 
 NaMi ist das Mitgliederverwaltungssystem der DPSG. Dieses Programm liest
-Mitglieds- und Tätigkeitsdaten aus NaMi und kann die DPSG-Mitgliedsnummern
-optional mit Einträgen in easyVerein abgleichen. Es verändert weder NaMi- noch
+Mitglieds- und Tätigkeitsdaten aus NaMi und kann Mitgliedschaft und ausgewählte
+Mitgliedsdaten optional mit easyVerein vergleichen. Es verändert weder NaMi- noch
 easyVerein-Daten; eine Übertragung zwischen den Systemen ist nicht enthalten.
 
 == Voraussetzungen und Start
@@ -49,9 +49,9 @@ Kompatibilität mit NaMi kann sich ändern.
 . Für den easyVerein-Abgleich unter *Einstellungen* den
   *API-Schlüssel speichern / ersetzen* und den Namen des individuellen
   Mitgliedsnummernfelds prüfen. Standard ist `DPSG Mitglieds-Nr.`.
-. Optional über *Gruppen aus easyVerein laden* den NaMi-Stufen Gruppen
-  zuordnen. Diese Zuordnungen werden derzeit nur gespeichert; ein
-  Gruppenabgleich findet nicht statt.
+. Für den vollständigen Stufenvergleich über *Gruppen aus easyVerein laden*
+  jeder NaMi-Altersstufe eine eigene Mitgliedergruppe zuordnen. Nicht
+  zugeordnete Stufen werden als nicht prüfbar angezeigt.
 . Änderungen am Feldnamen und an den Zuordnungen mit *Feldname und
   Zuordnungen speichern* übernehmen. Zugangsdaten werden beim jeweiligen
   Speichern sofort übernommen.
@@ -64,16 +64,21 @@ Informationen zur Entwicklung stehen in link:CONTRIBUTING.md[CONTRIBUTING.md].
 
 Das lokale Python-Programm ist für Windows vorgesehen und zeigt die Mitglieder
 der eigenen Gruppierung an. Die Tabellenüberschriften `NaMi-…` kennzeichnen
-abgerufene NaMi-Mitgliedsdaten. Die Spalte *easyVerein-Status* zeigt dagegen
-ausschließlich das Ergebnis des Abgleichs anhand der DPSG-Mitgliedsnummer;
-sie enthält keine von easyVerein übernommenen persönlichen Mitgliederdaten.
+abgerufene NaMi-Mitgliedsdaten. *easyVerein-Status* zeigt die Zuordnung anhand
+der DPSG-Mitgliedsnummer; *Datenvergleich* zeigt getrennt, ob die vereinbarten
+Angaben übereinstimmen.
 
 Ein ausgewähltes Mitglied erscheint rechts im Detailbereich. Der Bereich
 *NaMi-Daten (abgerufen)* zeigt alle geladenen NaMi-Angaben: Mitgliedsnummer,
 Vor- und Nachname, Geburtsdatum, Beitragsart, NaMi-Stufe, aktive Stufen,
 aktive Leitungstätigkeit, Mitgliedsstatus, Eintrittsdatum und Adresse.
-*easyVerein (nur Abgleich)* zeigt separat den abgeleiteten Abgleichstatus.
-Die Mitgliedsliste lässt sich nach NaMi-Name und easyVerein-Status filtern;
+*easyVerein (Mitgliedschaft)* zeigt den Zuordnungsstatus. Im Bereich
+*Datenvergleich (nur lesend)* stehen für jedes angezeigte Feld beide Werte
+und das Ergebnis; bei nicht prüfbaren Angaben wird die Ursache erläutert.
+Gleiche Daten sind standardmäßig ausgeblendet. Über *Gleiche Daten ausblenden*
+lassen sie sich wieder einblenden; die Auswahl gilt bis zum Programmende.
+Die Mitgliedsliste lässt sich nach NaMi-Name, easyVerein-Status und
+Datenvergleich filtern;
 weitere Filter für NaMi-Stufe, NaMi-Status und NaMi-Beitragsart erscheinen bei
 Bedarf unter *Weitere Filter anzeigen*. Standardmäßig werden aktive Mitglieder
 angezeigt; für andere Status den NaMi-Status-Filter ändern. Die
@@ -82,22 +87,44 @@ sich alle Filter auf einmal entfernen.
 Mit `Strg+C` wird die Zelle unter dem Mauszeiger kopiert. Über das Kontextmenü
 der Tabelle lässt sich außerdem die markierte Zeile kopieren.
 Beitragsart und Leiter-Tätigkeiten werden über zusätzliche NaMi-Abfragen
-ermittelt. Das Laden kann deshalb länger dauern.
+ermittelt. Das Laden kann deshalb länger dauern. Nach dem Einlesen der
+Mitgliederliste zeigt der Fortschrittsbalken, wie viele Mitglieder vollständig
+verarbeitet sind. Der easyVerein-Abgleich ist erst nach vollständigem Laden
+verfügbar.
 
 == Umfang des easyVerein-Abgleichs
 
 Der Abgleich ist nur lesend; eine Übertragung nach easyVerein ist nicht
-verfügbar. Der angezeigte easyVerein-Status ergibt sich aus der DPSG-Mitgliedsnummer
-und dem Status des passenden easyVerein-Eintrags. Es werden keine Namen oder
-Adressen aus easyVerein in der GUI angezeigt.
+verfügbar. Der easyVerein-Status ergibt sich aus der DPSG-Mitgliedsnummer
+und dem Status des passenden easyVerein-Eintrags.
 Der bestehende easyVerein-Abgleich berücksichtigt nur aktive Mitgliedschaften;
 `Keine aktive Mitgliedschaft gefunden` ist keine Freigabe zur Neuanlage.
+
+Für eindeutig zugeordnete aktive Mitglieder vergleicht das Programm Vorname,
+Nachname, Geburtsdatum, Straße und Hausnummer, Postleitzahl, Ort,
+Eintrittsdatum sowie die vier Altersstufen. Das NaMi-Stufenfeld und aktive
+Tätigkeitsstufen werden gemeinsam mit den zugeordneten easyVerein-Gruppen
+verglichen. Bei easyVerein werden nur Gruppenzuordnungen berücksichtigt, deren
+Beginn erreicht und deren Enddatum noch nicht erreicht ist. Andere Gruppen
+und die Leitungstätigkeit werden nicht verglichen.
+Fehlende, mehrfach vergebene oder nicht lesbare Stufenzuordnungen werden als
+nicht prüfbar angezeigt; vorhandene eindeutige Zuordnungen werden trotzdem
+geprüft.
+
+Texte werden nach Entfernen führender und abschließender Leerzeichen exakt
+verglichen; Groß- und Kleinschreibung bleibt relevant. Einseitig leere Werte
+sind Abweichungen, beidseitig leere Werte gelten als gleich. Fehlende oder
+nicht lesbare Angaben sind nicht prüfbar. Das NaMi-Eintrittsdatum wird direkt
+mit dem Eintritt in den easyVerein-Verein verglichen; diese Daten können
+fachlich Unterschiedliches bedeuten. Abweichungen sind Hinweise und keine
+Änderungsaufträge.
 
 == Abgleich mit easyVerein
 
 Der Abgleich ist optional und erfolgt ausschließlich lesend. In easyVerein
 unter *Einstellungen > API* einen API-Schlüssel mit einer eigenen Rolle und
-Leserechten für Mitglieder und individuelle Mitgliederfelder erstellen.
+Leserechten für Mitglieder, Kontaktdaten, Mitgliedergruppen und individuelle
+Mitgliederfelder erstellen. Fehlende Leserechte können den Vergleich verhindern.
 Schlüssel nicht per Chat weitergeben.
 
 Im Programm *Einstellungen* und dort *API-Schlüssel speichern / ersetzen*
@@ -125,8 +152,9 @@ Die Spalte *easyVerein-Status* und der gleichnamige Filter verwenden:
 * `Aktive Mitgliedschaft gefunden`: eine passende aktive Mitgliedschaft.
 * `Keine aktive Mitgliedschaft gefunden`: kein aktiver Treffer für die Nummer.
 * `Mehrere Treffer`: mehrere easyVerein-Mitgliedschaften haben diese Nummer.
-* `Status nicht feststellbar`: ein Treffer hat kein Eintrittsdatum oder eine
-  Feldzuordnung mit dieser Nummer hat keine lesbare Mitgliedsreferenz.
+* `Status nicht feststellbar`: ein Treffer hat kein Eintrittsdatum, eine
+  Feldzuordnung hat keine lesbare Mitgliedsreferenz oder ein Mitglied ist
+  mehreren DPSG-Nummern zugeordnet.
 * `Noch nicht geprüft`: für ein aktives Mitglied mit Nummer liegt noch kein
   erfolgreicher Abgleich vor.
 * `Mitgliedsnummer fehlt`: ein aktives NaMi-Mitglied hat keine Nummer, mit der
@@ -134,19 +162,31 @@ Die Spalte *easyVerein-Status* und der gleichnamige Filter verwenden:
 * `Nicht abgeglichen (inaktiv)`: das NaMi-Mitglied ist nicht aktiv und wird
   deshalb nicht mit easyVerein abgeglichen.
 
+Die zusätzliche Spalte *Datenvergleich* unterscheidet `Stimmen überein`,
+`Abweichungen`, `Nicht vollständig prüfbar` und `Nicht verglichen`.
+Abweichungen und unvollständig prüfbare Angaben können gleichzeitig
+vorkommen. Doppelte NaMi-Mitgliedsnummern werden nicht als eindeutig verglichen.
 Nach einem erfolgreichen Abgleich zeigt die Übersicht die Anzahl aktiver
-Mitglieder je Ergebnisstatus. *Nur Abweichungen* filtert auf `Keine aktive
-Mitgliedschaft gefunden`, `Mehrere Treffer`, `Status nicht feststellbar` und
-`Mitgliedsnummer fehlt`.
+Mitglieder je Mitgliedschaftsstatus und die Ergebnisse des Datenvergleichs.
+Die Kennzahl *Datenvergleich: Abweichungen* zählt Mitglieder mit mindestens
+einem abweichenden Feld, auch wenn weitere Felder nicht vollständig prüfbar sind.
+Diese Mitglieder erscheinen beim Filtern sowohl unter *Abweichungen* als auch
+unter *Nicht vollständig prüfbar*. Die Übersicht zählt unabhängig von den
+gewählten Filtern; die Datenvergleichszahlen können sich überschneiden.
 Ein erneutes Laden der NaMi-Mitglieder, Ersetzen des Schlüssels oder Ändern
-des Feldnamens setzt die Abgleichsergebnisse zurück. Fehler beim Abruf werden
-nicht als `Keine aktive Mitgliedschaft gefunden` gewertet.
+des Feldnamens oder der Stufenzuordnung setzt die Abgleichsergebnisse zurück.
+Fehler beim Abruf werden nicht als `Keine aktive Mitgliedschaft gefunden`
+gewertet. Die Ergebnisse sind eine Momentaufnahme der nacheinander gelesenen
+Daten; Änderungen während des Abrufs können nicht vollständig ausgeschlossen
+werden.
 Liefert easyVerein Feldzuordnungen ohne lesbare Mitgliedsreferenz, erscheinen
 sie im eigenen Tab *Feldzuordnungen ohne Mitglied*. Dort werden DPSG-Nummer
 oder `(keine Nummer)` und Feldzuordnungs-ID angezeigt. Diese Einträge sind
 keine bestätigten Mitgliedschaften; Namen und andere Mitgliedsdaten sind nicht
 bekannt. Die Daten und Zugriffsrechte sollten in easyVerein geprüft werden.
 Während längerer Abrufe zeigt die Oberfläche den laufenden Vorgang an.
+Bei einer ungültigen Referenz nennt die Fehlermeldung den Referenztyp und
+die Art des Formatfehlers, ohne die URL oder eine Mitglieds-ID anzuzeigen.
 
 == Einstellungen und Stufenzuordnung
 
@@ -164,12 +204,13 @@ Zugangsdaten werden beim jeweiligen Speichern sofort übernommen. Mit
 *Feldname und Zuordnungen speichern* werden diese Einstellungen in
 `einstellungen.json` im Projektverzeichnis gespeichert. Die Datei enthält
 den Feldnamen sowie IDs und Namen der zugeordneten Gruppen, aber keine
-Zugangsdaten. Sie wird nicht in Git aufgenommen. Ein geänderter Feldname setzt
-den letzten Abgleich zurück und wird beim nächsten Abgleich verwendet.
+Zugangsdaten. Sie wird nicht in Git aufgenommen. Ein geänderter Feldname oder
+eine geänderte Stufenzuordnung setzt den letzten Abgleich zurück und wird beim
+nächsten Abgleich verwendet.
 Beim Schließen mit ungespeicherten Änderungen können diese gespeichert oder
 verworfen werden; alternativ lässt sich das Schließen abbrechen.
-Die Gruppenzuordnungen werden derzeit nur gespeichert: Ein Gruppenabgleich
-oder Änderungen in easyVerein finden nicht statt.
+Die Gruppenzuordnungen werden für den lesenden Stufenvergleich verwendet;
+Änderungen in easyVerein finden nicht statt.
 
 == Nutzung und Datenschutz
 

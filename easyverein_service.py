@@ -1,6 +1,6 @@
-from collections import defaultdict
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field
 from datetime import date
 from enum import StrEnum
 from typing import Any
@@ -39,10 +39,25 @@ class FeldzuordnungOhneMitglied:
 
 
 @dataclass(frozen=True)
+class EasyVereinMitglied:
+    vorname: str = ""
+    nachname: str = ""
+    geburtsdatum: date | None = None
+    eintrittsdatum: date | None = None
+    strasse: str = ""
+    plz: str = ""
+    ort: str = ""
+    gruppen_ids: frozenset[int] | None = None
+    unbekannte_felder: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class Abgleichsergebnis:
     status: dict[str, str]
     erneuerung_empfohlen: bool | None
     unzugeordnete_felder: tuple[FeldzuordnungOhneMitglied, ...] = ()
+    mitglieder: dict[str, EasyVereinMitglied] = field(default_factory=dict)
+    nicht_lesbare_gruppen: frozenset[int] = frozenset()
 
     @property
     def referenzen_ohne_mitglied(self) -> int:
@@ -109,16 +124,32 @@ def _seiten(
 
 
 def _referenz_id(wert: object, endpunkt: str) -> int:
+    def ungueltig(grund: str) -> EasyVereinFehler:
+        return EasyVereinFehler(
+            f"easyVerein lieferte eine ungültige Referenz "
+            f"(Typ: {endpunkt}; Ursache: {grund})."
+        )
+
     if not isinstance(wert, str):
-        raise EasyVereinFehler("easyVerein lieferte eine ungültige Referenz.")
-    link = urlsplit(wert)
+        typen = {type(None): "null", bool: "boolescher Wert", int: "Zahl",
+                 float: "Zahl", list: "Liste", dict: "Objekt"}
+        raise ungueltig(f"statt einer URL: {typen.get(type(wert), 'anderer Datentyp')}")
+    try:
+        link = urlsplit(wert)
+    except ValueError as fehler:
+        raise ungueltig("ungültiges URL-Format") from fehler
     prefix = f"/api/v3.0/{endpunkt}/"
-    if (link.scheme != "https" or link.netloc != "easyverein.com"
-            or not link.path.startswith(prefix) or link.query or link.fragment):
-        raise EasyVereinFehler("easyVerein lieferte eine ungültige Referenz.")
+    if link.scheme != "https":
+        raise ungueltig("kein HTTPS")
+    if link.netloc != "easyverein.com":
+        raise ungueltig("unerwarteter Host")
+    if not link.path.startswith(prefix):
+        raise ungueltig("unerwarteter API-Pfad")
+    if link.query or link.fragment:
+        raise ungueltig("URL enthält Query oder Fragment")
     id_text = link.path[len(prefix):].rstrip("/")
     if not id_text.isascii() or not id_text.isdecimal() or int(id_text) <= 0:
-        raise EasyVereinFehler("easyVerein lieferte eine ungültige Referenz.")
+        raise ungueltig("ungültige Referenz-ID")
     return int(id_text)
 
 
@@ -168,6 +199,69 @@ def _abgleichsstatus_erstellen(
     return ergebnis
 
 
+def _vergleichsdaten(mitglied: Mapping[str, Any], heute: date) -> EasyVereinMitglied:
+    kontakt = mitglied.get("contact_details")
+    if kontakt is None or isinstance(kontakt, str):
+        kontakt = {}
+    if not isinstance(kontakt, Mapping):
+        raise EasyVereinFehler("easyVerein lieferte ungültige Kontaktdaten.")
+    felder = {
+        "vorname": "first_name", "nachname": "family_name",
+        "geburtsdatum": "date_of_birth", "strasse": "street", "plz": "zip", "ort": "city",
+    }
+    unbekannt = {name for name, api_name in felder.items() if api_name not in kontakt}
+    if "join_date" not in mitglied:
+        unbekannt.add("eintrittsdatum")
+
+    def text(api_name: str) -> str:
+        wert = kontakt.get(api_name)
+        if wert is None:
+            return ""
+        if not isinstance(wert, str):
+            raise EasyVereinFehler("easyVerein lieferte ein ungültiges Kontaktfeld.")
+        return wert.strip()
+
+    def datum(wert: object) -> date | None:
+        if wert in (None, ""):
+            return None
+        if not isinstance(wert, str):
+            raise EasyVereinFehler("easyVerein lieferte ein ungültiges Datum.")
+        try:
+            return date.fromisoformat(wert)
+        except ValueError as fehler:
+            raise EasyVereinFehler("easyVerein lieferte ein ungültiges Datum.") from fehler
+
+    gruppen = mitglied.get("member_groups")
+    if gruppen is not None:
+        if not isinstance(gruppen, list):
+            raise EasyVereinFehler("easyVerein lieferte ungültige Mitgliedergruppen.")
+        ids = set()
+        gruppen_vollstaendig = True
+        for zuordnung in gruppen:
+            if not isinstance(zuordnung, Mapping):
+                raise EasyVereinFehler("easyVerein lieferte ungültige Gruppenzuordnungen.")
+            if not {"member_group", "start", "end"}.issubset(zuordnung) or zuordnung["member_group"] is None:
+                gruppen_vollstaendig = False
+                continue
+            gruppe_id = _referenz_id(zuordnung["member_group"], "member-group")
+            beginn = datum(zuordnung["start"])
+            ende = datum(zuordnung["end"])
+            if beginn is not None and ende is not None and beginn > ende:
+                raise EasyVereinFehler("easyVerein lieferte einen ungültigen Gruppenzuordnungszeitraum.")
+            if (beginn is None or beginn <= heute) and (ende is None or heute < ende):
+                ids.add(gruppe_id)
+        gruppen_ids = frozenset(ids) if gruppen_vollstaendig else None
+    else:
+        gruppen_ids = None
+    return EasyVereinMitglied(
+        vorname=text("first_name"), nachname=text("family_name"),
+        geburtsdatum=datum(kontakt.get("date_of_birth")),
+        eintrittsdatum=datum(mitglied.get("join_date")),
+        strasse=text("street"), plz=text("zip"), ort=text("city"),
+        gruppen_ids=gruppen_ids, unbekannte_felder=frozenset(unbekannt),
+    )
+
+
 def gruppen_laden(schluessel: str) -> list[Gruppe]:
     """Lädt verfügbare easyVerein-Mitgliedergruppen lesend."""
     with requests.Session() as session:
@@ -187,7 +281,8 @@ def gruppen_laden(schluessel: str) -> list[Gruppe]:
 
 
 def mitgliedsnummern_laden(
-    schluessel: str, heute: date | None = None, *, feldname: str = STANDARD_FELD
+    schluessel: str, heute: date | None = None, *, feldname: str = STANDARD_FELD,
+    nummern: Collection[str] = (), gruppen_ids: Collection[int] = (),
 ) -> Abgleichsergebnis:
     """Gleicht DPSG-Mitgliedsnummern lesend mit aktiven easyVerein-Mitgliedern ab."""
     heute = heute or date.today()
@@ -239,6 +334,63 @@ def mitgliedsnummern_laden(
             if nummer and status[mitglied_id] != "inaktiv":
                 treffer[nummer][mitglied_id] = status[mitglied_id]
         result = _abgleichsstatus_erstellen(treffer, ungeklaert)
-        empfehlungen = (feld_empfehlung, mitglieder_empfehlung, zuordnungen_empfehlung)
+        aktive_ids = Counter(
+            id_
+            for eintraege in treffer.values()
+            for id_, mitglied_status in eintraege.items()
+            if mitglied_status == "aktiv"
+        )
+        for nummer, abgleichstatus in result.items():
+            if (abgleichstatus == EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN
+                    and aktive_ids[next(iter(treffer[nummer]))] > 1):
+                result[nummer] = EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR.value
+        ids_nach_nummer = {
+            nummer: next(iter(treffer[nummer]))
+            for nummer in nummern
+            if result.get(nummer) == EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN
+        }
+        daten_nach_id = {}
+        daten_empfehlungen = []
+        ids = sorted(set(ids_nach_nummer.values()))
+        for start in range(0, len(ids), 100):
+            batch = ids[start:start + 100]
+            daten, daten_empfehlung = _seiten(session, "member", {
+                "query": "{id,join_date,resignation_date,is_application,"
+                         "member_groups{member_group,start,end},"
+                         "contact_details{first_name,family_name,date_of_birth,street,zip,city}}",
+                "id__in": ",".join(str(id_) for id_ in batch),
+            })
+            daten_empfehlungen.append(daten_empfehlung)
+            for mitglied in daten:
+                id_ = mitglied.get("id")
+                if type(id_) is not int or id_ not in batch or id_ in daten_nach_id:
+                    raise EasyVereinFehler("easyVerein lieferte unerwartete Vergleichsdaten.")
+                if _mitgliedsstatus(mitglied, heute) != "aktiv":
+                    raise EasyVereinFehler(
+                        "Der easyVerein-Mitgliedschaftsstatus hat sich während des Abrufs geändert."
+                    )
+                daten_nach_id[id_] = _vergleichsdaten(mitglied, heute)
+        gruppen_gelesen = set()
+        gruppen = sorted(set(gruppen_ids)) if daten_nach_id else []
+        for start in range(0, len(gruppen), 100):
+            batch = gruppen[start:start + 100]
+            daten, gruppen_empfehlung = _seiten(session, "member-group", {
+                "query": "{id}", "id__in": ",".join(str(id_) for id_ in batch),
+            })
+            daten_empfehlungen.append(gruppen_empfehlung)
+            for gruppe in daten:
+                id_ = gruppe.get("id")
+                if type(id_) is not int or id_ not in batch or id_ in gruppen_gelesen:
+                    raise EasyVereinFehler("easyVerein lieferte unerwartete Mitgliedergruppen.")
+                gruppen_gelesen.add(id_)
+        vergleichsdaten = {
+            nummer: daten_nach_id[id_]
+            for nummer, id_ in ids_nach_nummer.items() if id_ in daten_nach_id
+        }
+        empfehlungen = (feld_empfehlung, mitglieder_empfehlung, zuordnungen_empfehlung,
+                        *daten_empfehlungen)
         empfehlung = True if True in empfehlungen else (None if None in empfehlungen else False)
-        return Abgleichsergebnis(result, empfehlung, tuple(unzugeordnete_felder))
+        return Abgleichsergebnis(
+            result, empfehlung, tuple(unzugeordnete_felder), vergleichsdaten,
+            frozenset(gruppen) - gruppen_gelesen,
+        )

@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from easyverein_service import (
     EasyVereinFehler, EasyVereinStatus, FeldzuordnungOhneMitglied,
-    gruppen_laden, mitgliedsnummern_laden, schluessel_speichern,
+    _referenz_id, _vergleichsdaten, gruppen_laden, mitgliedsnummern_laden, schluessel_speichern,
 )
 from einstellungen import Gruppe
 
@@ -30,6 +30,27 @@ def zuordnung(id_, nummer, feld=7):
 
 
 class EasyVereinTests(unittest.TestCase):
+    def test_referenzfehler_nennt_typ_und_ursache_ohne_rohdaten(self):
+        faelle = (
+            (7, "statt einer URL: Zahl"),
+            ({"id": 7}, "statt einer URL: Objekt"),
+            ("http://easyverein.com/api/v3.0/member-group/7", "kein HTTPS"),
+            ("https://example.org/api/v3.0/member-group/7", "unerwarteter Host"),
+            ("https://easyverein.com/api/v2.0/member-group/7", "unerwarteter API-Pfad"),
+            (f"{BASE}/member-group/7?token=vertraulich", "Query oder Fragment"),
+            (f"{BASE}/member-group/vertraulich", "ungültige Referenz-ID"),
+            ("https://[ungueltig", "ungültiges URL-Format"),
+        )
+        for wert, grund in faelle:
+            with self.subTest(grund=grund):
+                with self.assertRaises(EasyVereinFehler) as fehler:
+                    _referenz_id(wert, "member-group")
+                meldung = str(fehler.exception)
+                self.assertIn("member-group", meldung)
+                self.assertIn(grund, meldung)
+                self.assertNotIn("vertraulich", meldung)
+                self.assertNotIn("example.org", meldung)
+
     def test_konfiguriertes_feld_wird_verwendet(self):
         session = MagicMock()
         session.get.side_effect = [
@@ -96,6 +117,136 @@ class EasyVereinTests(unittest.TestCase):
         self.assertEqual(session.get.call_args_list[2].kwargs["params"]["page"], 2)
         self.assertTrue(all(call.kwargs["allow_redirects"] is False
                             for call in session.get.call_args_list))
+
+    def test_vergleichsdaten_werden_nur_fuer_eindeutige_treffer_geladen(self):
+        session = MagicMock()
+        kontakt = {"first_name": " Anna ", "family_name": "Muster",
+                   "date_of_birth": "2012-04-03", "street": None,
+                   "zip": "01234", "city": "Musterstadt"}
+        session.get.side_effect = [
+            seite([{"id": 7, "name": "DPSG Mitglieds-Nr.", "kind": "e"}]),
+            seite([mitglied(1), mitglied(2), mitglied(3)]),
+            seite([zuordnung(1, "123"), zuordnung(2, "456"), zuordnung(3, "456")]),
+            seite([{**mitglied(1), "contact_details": kontakt,
+                    "member_groups": [
+                        {"member_group": f"{BASE}/member-group/4", "start": None, "end": None}
+                    ]}]),
+        ]
+        with patch("easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            result = mitgliedsnummern_laden(
+                "test-token", date(2026, 12, 22), nummern={"123", "456"}
+            )
+        self.assertEqual(set(result.mitglieder), {"123"})
+        daten = result.mitglieder["123"]
+        self.assertEqual((daten.vorname, daten.geburtsdatum, daten.strasse, daten.plz),
+                         ("Anna", date(2012, 4, 3), "", "01234"))
+        self.assertEqual(daten.gruppen_ids, frozenset({4}))
+        self.assertFalse(daten.unbekannte_felder)
+        params = session.get.call_args_list[3].kwargs["params"]
+        query = params["query"]
+        self.assertIn("contact_details{first_name", query)
+        self.assertIn("member_groups{member_group,start,end}", query)
+        self.assertEqual(params["id__in"], "1")
+
+    def test_fehlende_felder_sind_nicht_bekannt_und_fremde_gruppenreferenz_fehlerhaft(self):
+        fremde_gruppe = [{"member_group": "https://example.org/member-group/4",
+                          "start": None, "end": None}]
+        for gruppen, fehler in ((None, False), (fremde_gruppe, True)):
+            with self.subTest(gruppen=gruppen):
+                session = MagicMock()
+                session.get.side_effect = [
+                    seite([{"id": 7, "name": "DPSG Mitglieds-Nr.", "kind": "e"}]),
+                    seite([mitglied(1)]),
+                    seite([zuordnung(1, "123")]),
+                    seite([{**mitglied(1),
+                            "contact_details": {"first_name": None}, "member_groups": gruppen}]),
+                ]
+                with patch("easyverein_service.requests.Session") as factory:
+                    factory.return_value.__enter__.return_value = session
+                    if fehler:
+                        with self.assertRaises(EasyVereinFehler):
+                            mitgliedsnummern_laden("test-token", nummern={"123"})
+                    else:
+                        daten = mitgliedsnummern_laden("test-token", nummern={"123"}).mitglieder["123"]
+                        self.assertEqual(daten.vorname, "")
+                        self.assertNotIn("vorname", daten.unbekannte_felder)
+                        self.assertIn("nachname", daten.unbekannte_felder)
+                        self.assertIsNone(daten.gruppen_ids)
+
+    def test_gruppenzuordnungen_werden_nach_gueltigkeitszeitraum_verglichen(self):
+        heute = date(2026, 12, 23)
+        gruppen = [
+            {"member_group": f"{BASE}/member-group/1", "start": None, "end": None},
+            {"member_group": f"{BASE}/member-group/2", "start": "2026-12-23", "end": None},
+            {"member_group": f"{BASE}/member-group/3", "start": "2026-12-24", "end": None},
+            {"member_group": f"{BASE}/member-group/4", "start": None, "end": "2026-12-23"},
+            {"member_group": f"{BASE}/member-group/5", "start": None, "end": "2026-12-24"},
+        ]
+        daten = _vergleichsdaten({**mitglied(1), "member_groups": gruppen}, heute)
+        self.assertEqual(daten.gruppen_ids, frozenset({1, 2, 5}))
+
+    def test_unvollstaendige_gruppenzuordnung_ist_nicht_pruefbar(self):
+        heute = date(2026, 12, 23)
+        for zuordnung in (
+            {"member_group": f"{BASE}/member-group/1", "start": None},
+            {"member_group": None, "start": None, "end": None},
+        ):
+            with self.subTest(zuordnung=zuordnung):
+                daten = _vergleichsdaten({**mitglied(1), "member_groups": [zuordnung]}, heute)
+                self.assertIsNone(daten.gruppen_ids)
+
+    def test_mehrere_nummern_fuer_ein_mitglied_sind_nicht_eindeutig(self):
+        for ohne_mitglied in (False, True):
+            with self.subTest(ohne_mitglied=ohne_mitglied):
+                session = MagicMock()
+                zuordnungen = [zuordnung(1, "123"), zuordnung(1, "456")]
+                if ohne_mitglied:
+                    zuordnungen.append({**zuordnung(2, "456"), "user_object": None})
+                session.get.side_effect = [
+                    seite([{"id": 7, "name": "DPSG Mitglieds-Nr.", "kind": "e"}]),
+                    seite([mitglied(1)]),
+                    seite(zuordnungen),
+                ]
+                with patch("easyverein_service.requests.Session") as factory:
+                    factory.return_value.__enter__.return_value = session
+                    result = mitgliedsnummern_laden("test-token", nummern={"123", "456"})
+                self.assertEqual(set(result.status.values()), {EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR})
+                self.assertFalse(result.mitglieder)
+                self.assertEqual(session.get.call_count, 3)
+
+    def test_vergleichsabruf_lehnt_fremde_ids_und_geaenderten_status_ab(self):
+        for daten in ([mitglied(99)], [mitglied(1, austritt="2025-01-01")]):
+            with self.subTest(daten=daten):
+                session = MagicMock()
+                session.get.side_effect = [
+                    seite([{"id": 7, "name": "DPSG Mitglieds-Nr.", "kind": "e"}]),
+                    seite([mitglied(1)]),
+                    seite([zuordnung(1, "123")]),
+                    seite(daten),
+                ]
+                with patch("easyverein_service.requests.Session") as factory:
+                    factory.return_value.__enter__.return_value = session
+                    with self.assertRaises(EasyVereinFehler):
+                        mitgliedsnummern_laden("test-token", date(2026, 12, 22), nummern={"123"})
+
+    def test_nicht_mehr_lesbare_gruppen_werden_ausgewiesen(self):
+        session = MagicMock()
+        session.get.side_effect = [
+            seite([{"id": 7, "name": "DPSG Mitglieds-Nr.", "kind": "e"}]),
+            seite([mitglied(1)]),
+            seite([zuordnung(1, "123")]),
+            seite([{**mitglied(1), "contact_details": {}, "member_groups": []}]),
+            seite([{"id": 4}], refresh="true"),
+        ]
+        with patch("easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            result = mitgliedsnummern_laden(
+                "test-token", nummern={"123"}, gruppen_ids={4, 5}
+            )
+        self.assertEqual(result.nicht_lesbare_gruppen, frozenset({5}))
+        self.assertTrue(result.erneuerung_empfohlen)
+        self.assertEqual(session.get.call_args_list[4].kwargs["params"]["id__in"], "4,5")
 
     def test_fehlender_erneuerungshinweis_bleibt_unbekannt(self):
         session = MagicMock()
