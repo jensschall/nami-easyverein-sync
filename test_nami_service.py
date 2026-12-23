@@ -1,5 +1,6 @@
 import unittest
 from datetime import date
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -7,7 +8,7 @@ from pynami.constants import DEFAULT_PARAMS
 from requests.exceptions import RequestException
 
 from nami_service import (
-    Mitglied, filtern, ist_leiter, mitglieder_laden, stufen,
+    Mitglied, NaMiFortschritt, filtern, ist_leiter, mitglieder_laden, stufen,
     zugangsdaten_laden, zugangsdaten_speichern,
 )
 
@@ -100,6 +101,59 @@ class NaMiServiceTests(unittest.TestCase):
         self.assertTrue(nami.abgemeldet)
         self.assertEqual(DEFAULT_PARAMS, {"page": 1, "start": 0, "limit": 10000})
 
+    def test_fortschritt_und_aggregierte_messung_fuer_alle_seiten(self):
+        nami = FakeNaMi({})
+        fortschritte = []
+        messungen = []
+        with patch("nami_service.NaMi", return_value=nami), \
+             patch("nami_service.perf_counter", side_effect=count()):
+            mitglieder = mitglieder_laden(
+                "nummer", "passwort", fortschritt=fortschritte.append, messung=messungen.append
+            )
+        self.assertEqual(len(mitglieder), 2)
+        self.assertEqual(fortschritte, [
+            NaMiFortschritt(0, 2), NaMiFortschritt(1, 2), NaMiFortschritt(2, 2),
+        ])
+        self.assertEqual(len(messungen), 1)
+        statistik = messungen[0]
+        self.assertEqual(statistik.gesamtdauer, 15)
+        self.assertEqual((statistik.mitgliedersuche.anzahl, statistik.mitgliedersuche.sekunden), (3, 3))
+        self.assertEqual((statistik.mitgliederdetails.anzahl, statistik.mitgliederdetails.sekunden), (2, 2))
+        self.assertEqual((statistik.taetigkeitslisten.anzahl, statistik.taetigkeitslisten.sekunden), (2, 2))
+        self.assertEqual(statistik.taetigkeitsdetails.anzahl, 0)
+        self.assertNotIn("Anna", repr(statistik))
+        self.assertNotIn("passwort", repr(statistik))
+
+    def test_fehler_meldet_teilmessung_ohne_falschen_fortschritt(self):
+        nami = FakeNaMi({})
+        fortschritte = []
+        messungen = []
+        with patch("nami_service.NaMi", return_value=nami), \
+             patch.object(nami.s, "get", side_effect=RequestException("vertrauliche Antwort")):
+            with self.assertRaises(RequestException):
+                mitglieder_laden(
+                    "nummer", "passwort", fortschritt=fortschritte.append, messung=messungen.append
+                )
+        self.assertEqual(fortschritte, [NaMiFortschritt(0, 2)])
+        self.assertEqual(messungen[0].mitgliederdetails.anzahl, 1)
+        self.assertEqual(messungen[0].taetigkeitslisten.anzahl, 0)
+        self.assertNotIn("vertraulich", repr(messungen))
+        self.assertTrue(nami.abgemeldet)
+
+    def test_leere_mitgliederliste_meldet_null_von_null(self):
+        nami = FakeNaMi({})
+        nami.seiten = [[]]
+        fortschritte = []
+        messungen = []
+        with patch("nami_service.NaMi", return_value=nami):
+            mitglieder = mitglieder_laden(
+                "nummer", "passwort", fortschritt=fortschritte.append, messung=messungen.append
+            )
+        self.assertEqual(mitglieder, [])
+        self.assertEqual(fortschritte, [NaMiFortschritt(0, 0)])
+        self.assertEqual(messungen[0].mitgliedersuche.anzahl, 1)
+        self.assertEqual(messungen[0].mitgliederdetails.anzahl, 0)
+
     def test_doppelte_seite_wird_als_fehler_gemeldet(self):
         nami = FakeNaMi({})
         nami.seiten = [[eintrag(1)], [eintrag(1)]]
@@ -123,6 +177,20 @@ class NaMiServiceTests(unittest.TestCase):
             with patch("nami_service.NaMi", return_value=nami):
                 with self.assertRaises(KeyError):
                     mitglieder_laden("123", "passwort")
+
+    def test_fehlende_detailfelder_werden_nicht_als_leer_verglichen(self):
+        nami = FakeNaMi({})
+        original = nami.get_detail
+        def get(url, params=None):
+            daten = original(url, params)
+            if isinstance(daten, dict):
+                del daten["ort"]
+            return daten
+        nami.s.get = get
+        with patch("nami_service.NaMi", return_value=nami):
+            mitglieder = mitglieder_laden("123", "passwort")
+        self.assertIn("ort", mitglieder[0].unbekannte_felder)
+        self.assertNotIn("strasse", mitglieder[0].unbekannte_felder)
         self.assertTrue(nami.abgemeldet)
 
     def test_filter_kombinieren_und_name_in_beiden_reihenfolgen(self):
@@ -215,10 +283,13 @@ class NaMiServiceTests(unittest.TestCase):
                 return {"taetigkeitId": 6, "gruppierungId": 1234, "untergliederungId": ""}
             return nami.get_detail(url, params)
         nami.s.get = get
+        messungen = []
         with patch("nami_service.NaMi", return_value=nami):
-            mitglied = mitglieder_laden("123", "passwort")[0]
+            mitglied = mitglieder_laden("123", "passwort", messung=messungen.append)[0]
         self.assertEqual(mitglied.aktive_stufen, ("Wölfling", "Jungpfadfinder"))
         self.assertEqual(stufen(mitglied), ("Wölflinge", "Jungpfadfinder", "Leiter"))
+        self.assertEqual(messungen[0].taetigkeitslisten.anzahl, 2)
+        self.assertEqual(messungen[0].taetigkeitsdetails.anzahl, 3)
 
     def test_fehlende_daten_sind_in_der_vorschau_erkennbar(self):
         nami = FakeNaMi({})

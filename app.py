@@ -18,8 +18,10 @@ from einstellungen import (
     speichern as einstellungen_speichern,
 )
 from nami_service import (
-    filtern, mitglieder_laden, stufen, zugangsdaten_laden, zugangsdaten_speichern,
+    NaMiFortschritt, filtern, mitglieder_laden, stufen,
+    zugangsdaten_laden, zugangsdaten_speichern,
 )
+from vergleich import Datenvergleich, VergleichStatus, daten_vergleichen
 
 EASY_STATUS_KENNZAHLEN = (
     EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN,
@@ -83,23 +85,24 @@ class Anwendung(tk.Tk):
         self.mitglieder = []
         self.nami_geladen = False
         self.ergebnisse = queue.Queue()
+        self.nami_ereignisse: queue.Queue[NaMiFortschritt] = queue.Queue()
         self.easy_ergebnisse = queue.Queue()
         self.gruppen_ergebnisse = queue.Queue()
         self.einstellungen = einstellungen if einstellungen is not None else einstellungen_laden()
         self.easy_status = {}
+        self.datenvergleiche = {}
         self.easy_unzugeordnet = ()
         self.tabellen_mitglieder = {}
         self.laeuft = False
         self.easy_abgeglichen = False
-        self.nur_abweichungen = tk.BooleanVar(value=False)
         self.sortierungen = {}
         self.detail_werte = {}
 
-        hauptbereich = ttk.Frame(self, style="App.TFrame", padding=(20, 16))
+        hauptbereich = ttk.Frame(self, style="App.TFrame", padding=(20, 10))
         hauptbereich.pack(fill="both", expand=True)
 
         kopf = ttk.Frame(hauptbereich, style="App.TFrame")
-        kopf.pack(fill="x", pady=(0, 14))
+        kopf.pack(fill="x", pady=(0, 8))
         self.einstellungen_button = ttk.Button(
             kopf, text="Einstellungen", command=self.einstellungen_oeffnen
         )
@@ -115,7 +118,7 @@ class Anwendung(tk.Tk):
             hauptbereich, text="NaMi und easyVerein",
             style="Card.TLabelframe", padding=(12, 8)
         )
-        aktionen.pack(fill="x", pady=(0, 10))
+        aktionen.pack(fill="x", pady=(0, 6))
         self.laden = ttk.Button(
             aktionen, text="Mitglieder laden", command=self.starten, style="Accent.TButton"
         )
@@ -161,6 +164,7 @@ class Anwendung(tk.Tk):
                                           command=self.abgleichen, state="disabled",
                                           style="Accent.TButton")
         self.abgleich_button.grid(row=0, column=1, sticky="w")
+        aktionen.columnconfigure(1, weight=1)
         self.schluessel_status = tk.StringVar()
         self.schluessel_status_label = ttk.Label(
             einstellungen_rahmen, textvariable=self.schluessel_status, style="Status.Neutral.TLabel"
@@ -207,7 +211,7 @@ class Anwendung(tk.Tk):
         ttk.Label(
             einstellungen_rahmen,
             text="Feldname und Zuordnungen werden erst mit dem Button unten gespeichert. "
-                 "Die Zuordnungen werden noch nicht für einen Gruppenabgleich verwendet.",
+                 "Die Zuordnungen werden für den lesenden Stufenvergleich verwendet.",
             wraplength=480,
         ).grid(row=13, column=0, columnspan=2, sticky="w", pady=(8, 8))
         self.einstellungen_speichern_button = ttk.Button(
@@ -219,58 +223,104 @@ class Anwendung(tk.Tk):
         filterrahmen = ttk.LabelFrame(
             hauptbereich, text="Mitglieder filtern", style="Card.TLabelframe", padding=(12, 8)
         )
-        filterrahmen.pack(fill="x", pady=(0, 10))
+        filterrahmen.pack(fill="x", pady=(0, 6))
         self.filter = {}
         self._erweiterte_filter_sichtbar = False
         self._filterfeld_erstellen(filterrahmen, "Name", 0)
         self._filterfeld_erstellen(filterrahmen, "easyVerein-Status", 1)
+        self.datenvergleich_filter = self._filterfeld_erstellen(filterrahmen, "Datenvergleich", 2)
         filterrahmen.columnconfigure(0, weight=2)
         filterrahmen.columnconfigure(1, weight=2)
+        filterrahmen.columnconfigure(2, weight=2)
         self.weitere_filter_button = ttk.Button(
             filterrahmen, text="Weitere Filter anzeigen ▸",
             command=self._weitere_filter_umschalten,
         )
-        self.weitere_filter_button.grid(row=1, column=2, padx=(4, 8), pady=(4, 0))
+        self.weitere_filter_button.grid(row=1, column=3, padx=(4, 8), pady=(4, 0))
         ttk.Button(
             filterrahmen, text="Filter zurücksetzen", command=self.filter_zuruecksetzen
-        ).grid(row=1, column=3, sticky="e", pady=(4, 0))
+        ).grid(row=1, column=4, sticky="e", pady=(4, 0))
         self.erweiterte_filter = ttk.Frame(filterrahmen, style="CardBody.TFrame")
         for spalte, bezeichnung in enumerate(("Stufe", "Status", "Beitragsart")):
             self._filterfeld_erstellen(self.erweiterte_filter, bezeichnung, spalte)
             self.erweiterte_filter.columnconfigure(spalte, weight=1)
         self.erweiterte_filter.grid(
-            row=2, column=0, columnspan=4, sticky="ew", pady=(8, 0)
+            row=2, column=0, columnspan=5, sticky="ew", pady=(8, 0)
         )
         self.erweiterte_filter.grid_remove()
 
         zusammenfassung = ttk.LabelFrame(
             hauptbereich, text="Abgleichübersicht", style="Card.TLabelframe", padding=(12, 8)
         )
-        zusammenfassung.pack(fill="x", pady=(0, 10))
+        zusammenfassung.pack(fill="x", pady=(0, 6))
+        self.vergleich_zusammenfassung = tk.StringVar(
+            value="Aktive NaMi-Mitglieder, ohne Filter: noch kein erfolgreicher Abgleich."
+        )
         ttk.Label(
-            zusammenfassung,
-            text="Status aktiver NaMi-Mitglieder nach dem letzten erfolgreichen Abgleich",
-            style="Subtitle.TLabel",
+            zusammenfassung, textvariable=self.vergleich_zusammenfassung,
+            style="Subtitle.TLabel", wraplength=900,
         ).pack(anchor="w", pady=(0, 6))
         kennzahlen = ttk.Frame(zusammenfassung, style="App.TFrame")
         kennzahlen.pack(fill="x")
         self.zusammenfassung_werte = {}
-        for status in EASY_STATUS_KENNZAHLEN:
+        kacheltexte = {
+            EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN: (
+                "Aktive Mitgliedschaft", "Ein aktiver Treffer zur Nummer."
+            ),
+            EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN: (
+                "Keine aktive Mitgliedschaft", "Kein aktiver Treffer zur Nummer."
+            ),
+            EasyVereinStatus.MEHRERE_TREFFER: (
+                "Mehrere Treffer", "Mehrere Treffer zur Nummer."
+            ),
+            EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR: (
+                "Status unklar", "Zuordnung oder Mitgliedschaft unklar."
+            ),
+            EasyVereinStatus.MITGLIEDSNUMMER_FEHLT: (
+                "Nummer fehlt", "Keine NaMi-Nummer zum Abgleich."
+            ),
+            VergleichStatus.ABWEICHUNG: (
+                "Datenvergleich: Abweichungen", "Mindestens ein Feld weicht ab."
+            ),
+        }
+        for spalte, status in enumerate((*EASY_STATUS_KENNZAHLEN, VergleichStatus.ABWEICHUNG)):
+            kennzahlen.columnconfigure(spalte, weight=1, uniform="kennzahlen")
             kachel = ttk.Frame(kennzahlen, style="Metric.TFrame", padding=(10, 5))
-            kachel.pack(side="left", fill="x", expand=True, padx=(0, 6))
-            ttk.Label(
-                kachel, text=status.value, style="MetricLabel.TLabel",
-                wraplength=150, justify="left",
-            ).pack(anchor="w")
+            kachel.grid(row=0, column=spalte, sticky="nsew", padx=(0, 6))
+            kachel_kopf = ttk.Frame(kachel, style="Metric.TFrame")
+            kachel_kopf.pack(fill="x")
             variable = tk.StringVar(value="—")
-            ttk.Label(kachel, textvariable=variable, style="MetricValue.TLabel").pack(anchor="w")
-            self.zusammenfassung_werte[status] = variable
-        self.abweichungen_check = ttk.Checkbutton(
-            zusammenfassung, text="Nur Abweichungen",
-            variable=self.nur_abweichungen, command=self.anzeigen, state="disabled",
-        )
-        self.abweichungen_check.pack(anchor="e", pady=(5, 0))
+            wert_label = ttk.Label(
+                kachel_kopf, textvariable=variable, style="MetricValue.TLabel"
+            )
+            wert_label.pack(side="right", anchor="n")
+            titel_label = ttk.Label(
+                kachel_kopf, text=kacheltexte[status][0],
+                style="MetricLabel.TLabel", wraplength=90, justify="left",
+            )
+            titel_label.pack(side="left", anchor="w")
+            beschreibung_label = ttk.Label(
+                kachel, text=kacheltexte[status][1], style="MetricDescription.TLabel",
+                wraplength=125, justify="left",
+            )
+            beschreibung_label.pack(anchor="w")
 
+            def breite_anpassen(
+                _, kopf=kachel_kopf, wert=wert_label, titel=titel_label,
+                beschreibung=beschreibung_label,
+            ):
+                if kopf.winfo_width() <= 1 or wert.winfo_width() <= 1:
+                    return
+                titel_breite = max(1, kopf.winfo_width() - wert.winfo_width() - 4)
+                text_breite = kopf.winfo_width()
+                if int(titel["wraplength"]) != titel_breite:
+                    titel.configure(wraplength=titel_breite)
+                if int(beschreibung["wraplength"]) != text_breite:
+                    beschreibung.configure(wraplength=text_breite)
+
+            kachel_kopf.bind("<Configure>", breite_anpassen)
+            wert_label.bind("<Configure>", breite_anpassen)
+            self.zusammenfassung_werte[status] = variable
         inhalt = ttk.Panedwindow(hauptbereich, orient="horizontal")
         inhalt.pack(fill="both", expand=True, pady=(0, 10))
         listenbereich = ttk.Frame(inhalt, style="App.TFrame", padding=(0, 0, 8, 0))
@@ -287,8 +337,7 @@ class Anwendung(tk.Tk):
         ).pack(anchor="w", pady=(0, 4))
         self.listen_hinweis = ttk.Label(
             listenbereich,
-            text="NaMi-Spalten zeigen abgerufene Mitgliedsdaten. easyVerein-Status zeigt nur "
-                 "den Abgleich über das eingestellte Mitgliedsnummernfeld – keine easyVerein-Personendaten.",
+            text="NaMi-Daten, Mitgliedschaft und Datenvergleich werden getrennt angezeigt.",
             style="Subtitle.TLabel", wraplength=900,
         )
         self.listen_hinweis.pack(anchor="w", pady=(0, 6))
@@ -307,11 +356,12 @@ class Anwendung(tk.Tk):
         tabellenrahmen.pack(fill="both", expand=True)
         tabellenrahmen.rowconfigure(0, weight=1)
         tabellenrahmen.columnconfigure(0, weight=1)
-        spalten = ("nummer", "vorname", "nachname", "geburt", "beitrag", "stufe", "easyverein")
+        spalten = ("nummer", "vorname", "nachname", "geburt", "beitrag", "stufe",
+                   "datenvergleich", "easyverein")
         self.spalten_titel = dict(zip(
             spalten,
             ("NaMi-Nr.", "NaMi-Vorname", "NaMi-Nachname", "NaMi-Geburtsdatum",
-             "NaMi-Beitragsart", "NaMi-Stufe(n)", "easyVerein-Status"),
+             "NaMi-Beitragsart", "NaMi-Stufe(n)", "Datenvergleich", "easyVerein-Status"),
         ))
         self.tabelle = ttk.Treeview(
             tabellenrahmen, columns=spalten, show="headings", selectmode="browse"
@@ -383,7 +433,9 @@ class Anwendung(tk.Tk):
         self._tabellenfarben_setzen(self.unzugeordnet_tabelle)
         self._unzugeordnete_anzeigen()
 
-        detail_canvas = tk.Canvas(details, background="#FFFFFF", highlightthickness=0)
+        detail_canvas = self.detail_canvas = tk.Canvas(
+            details, background="#FFFFFF", highlightthickness=0
+        )
         detail_scrollbar = ttk.Scrollbar(details, orient="vertical", command=detail_canvas.yview)
         detail_canvas.configure(yscrollcommand=detail_scrollbar.set)
         detail_canvas.pack(side="left", fill="both", expand=True)
@@ -428,20 +480,39 @@ class Anwendung(tk.Tk):
         for zeile, (titel, key) in enumerate(nami_felder):
             self._detailfeld_hinzufuegen(nami_details, zeile, titel, key)
         self.detail_easy = ttk.LabelFrame(
-            detail_inhalt, text="easyVerein (nur Abgleich)", style="Card.TLabelframe",
+            detail_inhalt, text="easyVerein (Mitgliedschaft)", style="Card.TLabelframe",
             padding=(10, 8),
         )
         easy_details = self.detail_easy
         easy_details.pack(fill="x", pady=(0, 8))
         ttk.Label(
             easy_details,
-            text="Zeigt nur den Abgleich anhand des eingestellten Mitgliedsnummernfelds. "
-                 "Es werden keine easyVerein-Personendaten angezeigt.",
+            text="Zuordnung anhand der DPSG-Mitgliedsnummer; der Vergleich ist nur lesend.",
             style="Subtitle.TLabel", wraplength=290, justify="left",
         ).pack(anchor="w", pady=(0, 6))
         easy_status_detail = ttk.Frame(easy_details, style="App.TFrame")
         easy_status_detail.pack(fill="x")
         self._detailfeld_hinzufuegen(easy_status_detail, 0, "Abgleichstatus", "easyverein")
+        self.detail_vergleich = ttk.LabelFrame(
+            detail_inhalt, text="Datenvergleich (nur lesend)", style="Card.TLabelframe",
+            padding=(10, 8),
+        )
+        self.vergleich_detail_status = tk.StringVar()
+        self.vergleich_status_label = ttk.Label(
+            self.detail_vergleich, textvariable=self.vergleich_detail_status,
+            style="FieldLabel.TLabel", wraplength=260, justify="left",
+        )
+        self.vergleich_status_label.pack(anchor="w", fill="x")
+        self.gleiche_daten_ausblenden = tk.BooleanVar(value=True)
+        self.gleiche_daten_check = ttk.Checkbutton(
+            self.detail_vergleich, text="Gleiche Daten ausblenden",
+            variable=self.gleiche_daten_ausblenden, command=self.auswahl_aktualisieren,
+        )
+        self.gleiche_daten_check.pack(anchor="w", pady=(4, 0))
+        self.vergleich_detail_felder = ttk.Frame(self.detail_vergleich, style="App.TFrame")
+        self.vergleich_detail_felder.pack(fill="x")
+        self.vergleich_detail_felder.bind("<Configure>", self._vergleich_breite_anpassen)
+        self.vergleich_felder = ()
         self._details_leeren()
 
         fuss = ttk.Frame(hauptbereich, style="App.TFrame")
@@ -539,17 +610,19 @@ class Anwendung(tk.Tk):
             )
             return False
         feld_geaendert = neue.feldname != self.einstellungen.feldname
+        gruppen_geaendert = neue.gruppen != self.einstellungen.gruppen
         self.einstellungen = neue
-        if feld_geaendert:
+        if feld_geaendert or gruppen_geaendert:
             self.easy_status = {}
+            self.datenvergleiche = {}
             self.easy_unzugeordnet = ()
             self.easy_abgeglichen = False
-            self.nur_abweichungen.set(False)
             self._unzugeordnete_anzeigen()
             self.zusammenfassung_aktualisieren()
             self.anzeigen()
         self.meldung.set("Einstellungen gespeichert." + (
-            " Bitte den easyVerein-Abgleich erneut ausführen." if feld_geaendert else ""
+            " Bitte den easyVerein-Abgleich erneut ausführen."
+            if feld_geaendert or gruppen_geaendert else ""
         ))
         self.meldung_label.configure(style="Status.Neutral.TLabel")
         self.einstellungen_fenster.withdraw()
@@ -630,14 +703,17 @@ class Anwendung(tk.Tk):
         variable = tk.StringVar()
         self.filter[bezeichnung] = variable
         if bezeichnung == "Name":
-            feld = ttk.Entry(rahmen, textvariable=variable)
+            feld = ttk.Entry(rahmen, textvariable=variable, width=18)
         else:
             feld = ttk.Combobox(rahmen, textvariable=variable, state="readonly")
             if bezeichnung in ("Stufe", "Status", "Beitragsart"):
                 setattr(self, f"auswahl_{bezeichnung}", feld)
             if bezeichnung == "easyVerein-Status":
-                feld.configure(width=34)
+                feld.configure(width=30)
                 feld["values"] = ("Alle", *(status.value for status in EasyVereinStatus))
+            elif bezeichnung == "Datenvergleich":
+                feld.configure(width=25)
+                feld["values"] = ("Alle", *(status.value for status in VergleichStatus))
             else:
                 feld["values"] = ("Alle",)
             variable.set("Alle")
@@ -729,7 +805,9 @@ class Anwendung(tk.Tk):
         self.style.configure("MetricLabel.TLabel", background="#EEF3F8", foreground="#596579",
                              font=("Segoe UI", 8, "bold"))
         self.style.configure("MetricValue.TLabel", background="#EEF3F8", foreground="#172B4D",
-                             font=("Segoe UI", 15, "bold"))
+                             font=("Segoe UI", 13, "bold"))
+        self.style.configure("MetricDescription.TLabel", background="#EEF3F8", foreground="#596579",
+                             font=("Segoe UI", 8))
         self.style.configure("Status.Neutral.TLabel", background="#FFFFFF", foreground="#596579")
         self.style.configure("Status.Pending.TLabel", background="#FFFFFF", foreground="#8A4B0F")
         self.style.configure("Status.Success.TLabel", background="#FFFFFF", foreground="#067647")
@@ -748,8 +826,10 @@ class Anwendung(tk.Tk):
     @staticmethod
     def _tabellenfarben_setzen(tabelle):
         tabelle.tag_configure(
-            EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value, foreground="#067647"
+            "datenvergleich_gleich", foreground="#067647"
         )
+        tabelle.tag_configure("datenvergleich_abweichung", foreground="#B42318")
+        tabelle.tag_configure("datenvergleich_unvollstaendig", foreground="#8A4B0F")
         for status in EASY_STATUS_ABWEICHUNGEN:
             farbe = ("#B42318" if status in (
                 EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN,
@@ -791,6 +871,11 @@ class Anwendung(tk.Tk):
         if hasattr(self, "detail_nami"):
             self.detail_nami.pack_forget()
             self.detail_easy.pack_forget()
+            self.detail_vergleich.pack_forget()
+            self.vergleich_felder = ()
+            self.vergleich_detail_status.set("")
+            for widget in self.vergleich_detail_felder.winfo_children():
+                widget.destroy()
             self.detail_leer.pack(anchor="w", fill="x", pady=(8, 0))
 
     def _detailfeld_hinzufuegen(self, rahmen, zeile, titel, key):
@@ -817,8 +902,9 @@ class Anwendung(tk.Tk):
 
     def _details_aktualisieren(self, mitglied):
         self.detail_leer.pack_forget()
-        self.detail_nami.pack(fill="x", pady=(0, 8))
         self.detail_easy.pack(fill="x", pady=(0, 8))
+        self.detail_vergleich.pack(fill="x", pady=(0, 8))
+        self.detail_nami.pack(fill="x", pady=(0, 8))
         datum = lambda wert: wert.strftime("%d.%m.%Y") if wert else "—"
         werte = {
             "nummer": mitglied.nummer,
@@ -838,6 +924,71 @@ class Anwendung(tk.Tk):
         }
         for key, variable in self.detail_werte.items():
             variable.set(werte[key] or "—")
+        self._vergleich_details_anzeigen(mitglied)
+
+    def _vergleich_breite_anpassen(self, event=None):
+        breite = max(60, (event.width if event else self.vergleich_detail_felder.winfo_width()) - 4)
+        self.vergleich_status_label.configure(wraplength=breite)
+        for widget in self.vergleich_detail_felder.winfo_children():
+            labels = widget.winfo_children() if isinstance(widget, ttk.Frame) else (widget,)
+            for label in labels:
+                label.configure(wraplength=breite)
+
+    def _vergleich_status_fuer(self, mitglied):
+        vergleich = self.datenvergleiche.get(mitglied.nummer)
+        if not self.easy_abgeglichen or mitglied.status.casefold() != "aktiv" or vergleich is None:
+            return VergleichStatus.NICHT_VERGLICHEN.value
+        return vergleich.status
+
+    def _vergleich_details_anzeigen(self, mitglied):
+        for widget in self.vergleich_detail_felder.winfo_children():
+            widget.destroy()
+        status = self._vergleich_status_fuer(mitglied)
+        self.vergleich_detail_status.set(status)
+        vergleich = self.datenvergleiche.get(mitglied.nummer)
+        if status == VergleichStatus.NICHT_VERGLICHEN or vergleich is None:
+            self.vergleich_felder = ()
+            if mitglied.status.casefold() != "aktiv":
+                hinweis = "Inaktive NaMi-Mitglieder werden nicht verglichen."
+            elif not mitglied.nummer:
+                hinweis = "Die NaMi-Mitgliedsnummer fehlt; eine Zuordnung ist nicht möglich."
+            elif not self.easy_abgeglichen:
+                hinweis = "Bitte den easyVerein-Abgleich starten."
+            else:
+                hinweis = (
+                    "Ein Datenvergleich ist nur bei einer eindeutigen aktiven "
+                    "easyVerein-Mitgliedschaft möglich."
+                )
+            ttk.Label(
+                self.vergleich_detail_felder, text=hinweis,
+                style="Subtitle.TLabel", wraplength=260, justify="left",
+            ).pack(anchor="w", pady=(4, 0))
+            self._vergleich_breite_anpassen()
+            return
+        self.vergleich_felder = tuple(
+            feld for feld in vergleich.felder
+            if not self.gleiche_daten_ausblenden.get() or feld.ergebnis != "Gleich"
+        )
+        if vergleich.grund:
+            ttk.Label(
+                self.vergleich_detail_felder, text=vergleich.grund,
+                style="Subtitle.TLabel", wraplength=260, justify="left",
+            ).pack(anchor="w", pady=(4, 0))
+        if not self.vergleich_felder and vergleich.felder and not vergleich.grund:
+            ttk.Label(
+                self.vergleich_detail_felder, text="Alle verglichenen Felder stimmen überein.",
+                style="Subtitle.TLabel", wraplength=260, justify="left",
+            ).pack(anchor="w", pady=(4, 0))
+        for feld in self.vergleich_felder:
+            rahmen = ttk.Frame(self.vergleich_detail_felder, style="App.TFrame", padding=(0, 8, 0, 0))
+            rahmen.pack(fill="x")
+            ttk.Label(rahmen, text=f"{feld.titel}: {feld.ergebnis}",
+                      style="FieldLabel.TLabel", wraplength=260, justify="left").pack(anchor="w")
+            for text in (f"NaMi: {feld.nami}", f"easyVerein: {feld.easyverein}", feld.grund):
+                if text:
+                    ttk.Label(rahmen, text=text, style="DetailValue.TLabel",
+                              wraplength=260, justify="left").pack(anchor="w", fill="x")
+        self._vergleich_breite_anpassen()
 
     def auswahl_aktualisieren(self, _event=None):
         auswahl = self.tabelle.selection()
@@ -864,6 +1015,8 @@ class Anwendung(tk.Tk):
                 wert = mitglied.beitragsart
             elif spalte == "stufe":
                 wert = ", ".join(stufen(mitglied))
+            elif spalte == "datenvergleich":
+                wert = self._vergleich_status_fuer(mitglied)
             else:
                 wert = self._easy_status_fuer(mitglied)
             return str(wert).casefold()
@@ -878,27 +1031,41 @@ class Anwendung(tk.Tk):
 
     def filter_zuruecksetzen(self):
         self.filter["Name"].set("")
-        for name in ("Stufe", "Status", "Beitragsart", "easyVerein-Status"):
+        for name in ("Stufe", "Status", "Beitragsart", "easyVerein-Status", "Datenvergleich"):
             self.filter[name].set("Alle")
-        self.nur_abweichungen.set(False)
         self.anzeigen()
 
     def zusammenfassung_aktualisieren(self):
         if not self.easy_abgeglichen:
+            self.vergleich_zusammenfassung.set(
+                "Aktive NaMi-Mitglieder, ohne Filter: noch kein erfolgreicher Abgleich."
+            )
             for variable in self.zusammenfassung_werte.values():
                 variable.set("—")
-            self.abweichungen_check.configure(state="disabled")
-            self.nur_abweichungen.set(False)
             self.filter["easyVerein-Status"].set("Alle")
+            self.filter["Datenvergleich"].set("Alle")
             return
         zaehler = Counter(
             self._easy_status_fuer(mitglied)
             for mitglied in self.mitglieder
             if mitglied.status.casefold() == "aktiv"
         )
-        for status, variable in self.zusammenfassung_werte.items():
-            variable.set(str(zaehler.get(status, 0)))
-        self.abweichungen_check.configure(state="normal")
+        for status in EASY_STATUS_KENNZAHLEN:
+            self.zusammenfassung_werte[status].set(str(zaehler.get(status, 0)))
+        aktive_vergleiche = [
+            self.datenvergleiche.get(m.nummer)
+            for m in self.mitglieder if m.status.casefold() == "aktiv"
+        ]
+        gleich = sum(v is not None and not v.hat_abweichungen and not v.unvollstaendig
+                     for v in aktive_vergleiche)
+        abweichend = sum(v is not None and v.hat_abweichungen for v in aktive_vergleiche)
+        unvollstaendig = sum(v is not None and v.unvollstaendig for v in aktive_vergleiche)
+        self.zusammenfassung_werte[VergleichStatus.ABWEICHUNG].set(str(abweichend))
+        self.vergleich_zusammenfassung.set(
+            f"Aktive NaMi-Mitglieder nach letztem Abgleich, ohne Filter: "
+            f"{gleich} gleich · {abweichend} mit Abweichungen · "
+            f"{unvollstaendig} nicht vollständig prüfbar (Überschneidungen möglich)."
+        )
 
     def _unzugeordnete_anzeigen(self):
         self.unzugeordnet_tabelle.delete(*self.unzugeordnet_tabelle.get_children())
@@ -922,10 +1089,12 @@ class Anwendung(tk.Tk):
             self.liste_meldung.set(
                 "easyVerein-Abgleich läuft … Die NaMi-Mitgliedsdaten bleiben unverändert."
             )
+        self.progressbar.configure(mode="indeterminate", maximum=100, value=0)
         self.progressbar.start(12)
 
     def _ladevorgang_beenden(self):
         self.progressbar.stop()
+        self.progressbar.configure(mode="indeterminate", maximum=100, value=0)
         self.laeuft = False
 
     def kontextmenue_zeigen(self, event):
@@ -976,6 +1145,7 @@ class Anwendung(tk.Tk):
         self.mitglieder = []
         self.nami_geladen = False
         self.easy_status = {}
+        self.datenvergleiche = {}
         self.easy_unzugeordnet = ()
         self.easy_abgeglichen = False
         self._unzugeordnete_anzeigen()
@@ -1002,6 +1172,7 @@ class Anwendung(tk.Tk):
         self.mitglieder = []
         self.nami_geladen = False
         self.easy_status = {}
+        self.datenvergleiche = {}
         self.easy_unzugeordnet = ()
         self.easy_abgeglichen = False
         self._unzugeordnete_anzeigen()
@@ -1019,19 +1190,40 @@ class Anwendung(tk.Tk):
 
     def laden_im_hintergrund(self, nummer, passwort):
         try:
-            self.ergebnisse.put((mitglieder_laden(nummer, passwort), None))
+            self.ergebnisse.put((mitglieder_laden(
+                nummer, passwort, fortschritt=self.nami_ereignisse.put,
+            ), None))
         except ValidationError as fehler:
             felder = ", ".join(validierungsdetails(fehler.messages)) or "(nicht angegeben)"
             self.ergebnisse.put((None, f"ValidationError\nBetroffene Felder: {felder}"))
         except Exception as fehler:
             self.ergebnisse.put((None, type(fehler).__name__))
 
+    def _nami_ereignisse_anzeigen(self):
+        while True:
+            try:
+                ereignis = self.nami_ereignisse.get_nowait()
+            except queue.Empty:
+                break
+            self.progressbar.stop()
+            self.progressbar.configure(
+                mode="determinate", maximum=max(1, ereignis.gesamt), value=ereignis.verarbeitet,
+            )
+            text = (
+                f"NaMi-Mitglieder werden geladen: {ereignis.verarbeitet} "
+                f"von {ereignis.gesamt} verarbeitet."
+            )
+            self.liste_meldung.set(text)
+            self.meldung.set(text)
+
     def ergebnis_pruefen(self):
+        self._nami_ereignisse_anzeigen()
         try:
             mitglieder, fehler = self.ergebnisse.get_nowait()
         except queue.Empty:
             self.after(100, self.ergebnis_pruefen)
             return
+        self._nami_ereignisse_anzeigen()
         self._ladevorgang_beenden()
         self.laden.configure(state="normal")
         self._einstellungen_bedienbar(True)
@@ -1086,9 +1278,9 @@ class Anwendung(tk.Tk):
                                  f"({type(fehler).__name__}).")
             return
         self.easy_status = {}
+        self.datenvergleiche = {}
         self.easy_unzugeordnet = ()
         self.easy_abgeglichen = False
-        self.nur_abweichungen.set(False)
         self._unzugeordnete_anzeigen()
         self.zusammenfassung_aktualisieren()
         self.anzeigen()
@@ -1108,9 +1300,9 @@ class Anwendung(tk.Tk):
             messagebox.showwarning("easyVerein", "Bitte zuerst einen API-Schlüssel speichern.")
             return
         self.easy_status = {}
+        self.datenvergleiche = {}
         self.easy_unzugeordnet = ()
         self.easy_abgeglichen = False
-        self.nur_abweichungen.set(False)
         self._unzugeordnete_anzeigen()
         self.zusammenfassung_aktualisieren()
         self.anzeigen()
@@ -1124,8 +1316,15 @@ class Anwendung(tk.Tk):
 
     def easy_im_hintergrund(self, schluessel):
         try:
+            nummern = Counter(
+                m.nummer for m in self.mitglieder if m.status.casefold() == "aktiv" and m.nummer
+            )
             self.easy_ergebnisse.put((
-                mitgliedsnummern_laden(schluessel, feldname=self.einstellungen.feldname), None, None
+                mitgliedsnummern_laden(
+                    schluessel, feldname=self.einstellungen.feldname,
+                    nummern={nummer for nummer, anzahl in nummern.items() if anzahl == 1},
+                    gruppen_ids={gruppe.id for gruppe in self.einstellungen.gruppen.values()},
+                ), None, None
             ))
         except EasyVereinFehler as fehler:
             self.easy_ergebnisse.put((None, str(fehler), None))
@@ -1150,6 +1349,7 @@ class Anwendung(tk.Tk):
         self.abgleich_button.configure(state="normal" if self.mitglieder else "disabled")
         if fehler:
             self.easy_abgeglichen = False
+            self.datenvergleiche = {}
             self.zusammenfassung_aktualisieren()
             self.easy_unzugeordnet = ()
             self._unzugeordnete_anzeigen()
@@ -1170,6 +1370,29 @@ class Anwendung(tk.Tk):
                 )
                 for m in self.mitglieder if m.status.casefold() == "aktiv" and m.nummer
             }
+            nummern = Counter(
+                m.nummer for m in self.mitglieder if m.status.casefold() == "aktiv" and m.nummer
+            )
+            self.datenvergleiche = {}
+            for mitglied in self.mitglieder:
+                if mitglied.status.casefold() != "aktiv" or not mitglied.nummer:
+                    continue
+                if nummern[mitglied.nummer] > 1:
+                    self.datenvergleiche[mitglied.nummer] = Datenvergleich(
+                        grund="Die NaMi-Mitgliedsnummer ist mehrfach vorhanden; "
+                              "ein eindeutiger Vergleich ist nicht möglich."
+                    )
+                elif self.easy_status[mitglied.nummer] == EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN:
+                    easy_mitglied = ergebnis.mitglieder.get(mitglied.nummer)
+                    self.datenvergleiche[mitglied.nummer] = (
+                        daten_vergleichen(
+                            mitglied, easy_mitglied, self.einstellungen.gruppen,
+                            ergebnis.nicht_lesbare_gruppen,
+                        )
+                        if easy_mitglied is not None else Datenvergleich(
+                            grund="Die Vergleichsdaten von easyVerein sind nicht verfügbar."
+                        )
+                    )
             self.easy_unzugeordnet = ergebnis.unzugeordnete_felder
             self._unzugeordnete_anzeigen()
             self.zusammenfassung_aktualisieren()
@@ -1204,9 +1427,11 @@ class Anwendung(tk.Tk):
             sichtbar = [
                 m for m in sichtbar if self._easy_status_fuer(m) == easy_status_filter
             ]
-        if self.nur_abweichungen.get() and self.easy_abgeglichen:
+        vergleich_filter = self.filter["Datenvergleich"].get()
+        if vergleich_filter != "Alle":
             sichtbar = [
-                m for m in sichtbar if self._easy_status_fuer(m) in EASY_STATUS_ABWEICHUNGEN
+                m for m in sichtbar
+                if vergleich_filter in self._vergleich_status_fuer(m).split("; ")
             ]
         self.tabelle.delete(*self.tabelle.get_children())
         self.tabellen_mitglieder.clear()
@@ -1214,9 +1439,20 @@ class Anwendung(tk.Tk):
         for m in sichtbar:
             datum = m.geburtsdatum.strftime("%d.%m.%Y") if m.geburtsdatum else ""
             status = self._easy_status_fuer(m)
+            datenstatus = self._vergleich_status_fuer(m)
+            tag = status
+            if status == EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN:
+                vergleich = self.datenvergleiche.get(m.nummer)
+                if vergleich is not None:
+                    tag = ("datenvergleich_abweichung" if vergleich.hat_abweichungen
+                           else "datenvergleich_unvollstaendig" if vergleich.unvollstaendig
+                           else "datenvergleich_gleich")
+                else:
+                    tag = ""
             zeile = self.tabelle.insert("", "end", values=(m.nummer, m.vorname, m.nachname,
-                                                            datum, m.beitragsart, ", ".join(stufen(m)), status),
-                                         tags=(status,))
+                                                            datum, m.beitragsart, ", ".join(stufen(m)),
+                                                            datenstatus, status),
+                                         tags=(tag,))
             self.tabellen_mitglieder[zeile] = m
             if m is ausgewaehlt:
                 self.tabelle.selection_set(zeile)

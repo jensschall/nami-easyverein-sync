@@ -10,9 +10,12 @@ from marshmallow import ValidationError
 from requests import HTTPError
 
 from app import Anwendung, UngespeicherteEinstellungenDialog, validierungsdetails
-from easyverein_service import Abgleichsergebnis, EasyVereinStatus, FeldzuordnungOhneMitglied
+from easyverein_service import (
+    Abgleichsergebnis, EasyVereinMitglied, EasyVereinStatus, FeldzuordnungOhneMitglied,
+)
 from einstellungen import Einstellungen, Gruppe
-from nami_service import Mitglied
+from nami_service import Mitglied, NaMiFortschritt
+from vergleich import Datenvergleich, Feldvergleich, VergleichStatus
 
 
 class FehlermeldungTests(unittest.TestCase):
@@ -21,7 +24,7 @@ class FehlermeldungTests(unittest.TestCase):
             "email": ["Ungültiger Wert: privat@example.com"],
             "kontoverbindung": {"iban": ["Vertraulicher Wert"]},
         })
-        anwendung = SimpleNamespace(ergebnisse=queue.Queue())
+        anwendung = SimpleNamespace(ergebnisse=queue.Queue(), nami_ereignisse=queue.Queue())
         with patch("app.mitglieder_laden", side_effect=fehler):
             Anwendung.laden_im_hintergrund(anwendung, "nummer", "passwort")
         mitglieder, meldung = anwendung.ergebnisse.get_nowait()
@@ -82,6 +85,14 @@ class AnmeldungTests(unittest.TestCase):
         self.assertEqual(anwendung.laden.grid_info()["row"], anwendung.abgleich_button.grid_info()["row"])
         self.assertLess(anwendung.laden.grid_info()["column"], anwendung.abgleich_button.grid_info()["column"])
 
+    def test_aktionsbereich_zeigt_keine_nami_messung(self):
+        labels = []
+        for widget in self.anwendung.laden.master.winfo_children():
+            if widget.winfo_class() == "TLabel":
+                variable = widget.cget("textvariable")
+                labels.append(self.anwendung.getvar(variable) if variable else widget.cget("text"))
+        self.assertFalse(any("NaMi-Messung" in text for text in labels))
+
     def test_strg_c_kopiert_zelle_unter_maus_in_markierter_zeile(self):
         anwendung = self.anwendung
         tabelle = anwendung.tabelle
@@ -117,6 +128,63 @@ class AnmeldungTests(unittest.TestCase):
             thread.assert_called_once()
             self.assertEqual(str(anwendung.zugangsdaten_button["state"]), "disabled")
             self.assertIn("NaMi-Mitglieder werden geladen", anwendung.liste_meldung.get())
+
+    def test_nami_fortschritt_anzeigen(self):
+        anwendung = self.anwendung
+        anwendung._ladevorgang_starten("NaMi lädt Mitglieder …")
+        anwendung.nami_ereignisse.put(NaMiFortschritt(2, 5))
+        anwendung.ergebnis_pruefen()
+        self.assertEqual(str(anwendung.progressbar["mode"]), "determinate")
+        self.assertEqual(float(anwendung.progressbar["maximum"]), 5)
+        self.assertEqual(float(anwendung.progressbar["value"]), 2)
+        self.assertIn("2 von 5", anwendung.liste_meldung.get())
+        self.assertEqual(str(anwendung.abgleich_button["state"]), "disabled")
+
+        anwendung.ergebnisse.put(([Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")], None))
+        anwendung.ergebnis_pruefen()
+        self.assertEqual(str(anwendung.progressbar["mode"]), "indeterminate")
+        self.assertTrue(anwendung.nami_geladen)
+
+    def test_na_mi_hintergrundprozess_leitet_ereignisse_und_ergebnis_weiter(self):
+        anwendung = self.anwendung
+        mitglied = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
+
+        def laden(nummer, passwort, *, fortschritt):
+            fortschritt(NaMiFortschritt(0, 1))
+            fortschritt(NaMiFortschritt(1, 1))
+            return [mitglied]
+
+        anwendung._ladevorgang_starten("NaMi lädt Mitglieder …")
+        with patch("app.mitglieder_laden", side_effect=laden):
+            anwendung.laden_im_hintergrund("nummer", "passwort")
+        anwendung.ergebnis_pruefen()
+        self.assertEqual(anwendung.mitglieder, [mitglied])
+        self.assertIn("abgeschlossen", anwendung.meldung.get())
+
+    def test_fortschritt_kurz_vor_ergebnis_ueberschreibt_nicht_den_abschluss(self):
+        anwendung = self.anwendung
+        anwendung._ladevorgang_starten("NaMi lädt Mitglieder …")
+
+        def ergebnis():
+            anwendung.nami_ereignisse.put(NaMiFortschritt(1, 1))
+            return [Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")], None
+
+        with patch.object(anwendung.ergebnisse, "get_nowait", side_effect=ergebnis):
+            anwendung.ergebnis_pruefen()
+        self.assertEqual(str(anwendung.progressbar["mode"]), "indeterminate")
+        self.assertIn("abgeschlossen", anwendung.meldung.get())
+        self.assertTrue(anwendung.nami_ereignisse.empty())
+
+    def test_fehler_beendet_fortschritt_und_sperrt_abgleich(self):
+        anwendung = self.anwendung
+        anwendung._ladevorgang_starten("NaMi lädt Mitglieder …")
+        anwendung.nami_ereignisse.put(NaMiFortschritt(1, 5))
+        anwendung.ergebnisse.put((None, "Testfehler"))
+        with patch("app.messagebox.showerror"):
+            anwendung.ergebnis_pruefen()
+        self.assertEqual(str(anwendung.progressbar["mode"]), "indeterminate")
+        self.assertFalse(anwendung.nami_geladen)
+        self.assertEqual(str(anwendung.abgleich_button["state"]), "disabled")
 
     def test_zugangsdaten_speichern_und_ersetzen_setzt_ergebnisse_zurueck(self):
         anwendung = self.anwendung
@@ -190,7 +258,117 @@ class AnmeldungTests(unittest.TestCase):
                              EasyVereinStatus.NICHT_ABGEGLICHEN_INAKTIV.value,
                          ])
 
-    def test_abgleichuebersicht_zaehlt_statusse_und_filtert_abweichungen(self):
+    def test_datenvergleich_detail_und_abweichungsfilter(self):
+        anwendung = self.anwendung
+        anwendung.einstellungen = Einstellungen(gruppen={
+            "Wölfling": Gruppe(1, "Wölflinge"), "Jungpfadfinder": Gruppe(2, "Jupfis"),
+            "Pfadfinder": Gruppe(3, "Pfadis"), "Rover": Gruppe(4, "Rover"),
+        })
+        anwendung.mitglieder = [
+            Mitglied("1", "Anna", "Muster", None, "", "Rover", "Aktiv"),
+            Mitglied("2", "Ben", "Muster", None, "", "Rover", "Aktiv"),
+        ]
+        daten = {
+            "1": EasyVereinMitglied(vorname="Anna", nachname="Muster", gruppen_ids=frozenset({4})),
+            "2": EasyVereinMitglied(vorname="Benjamin", nachname="Muster", gruppen_ids=None),
+        }
+        anwendung.filter["Status"].set("Alle")
+        anwendung.easy_ergebnisse.put((Abgleichsergebnis({
+            nummer: EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value for nummer in daten
+        }, False, mitglieder=daten), None, None))
+        anwendung.easy_ergebnis_pruefen()
+        zeilen = anwendung.tabelle.get_children()
+        self.assertEqual(anwendung.tabelle.item(zeilen[0], "values")[-2], "Stimmen überein")
+        self.assertIn("Abweichungen", anwendung.tabelle.item(zeilen[1], "values")[-2])
+        self.assertIn("Nicht vollständig prüfbar", anwendung.tabelle.item(zeilen[1], "values")[-2])
+        self.assertEqual(anwendung.tabelle.item(zeilen[0], "tags"), ("datenvergleich_gleich",))
+        anwendung.tabelle.selection_set(zeilen[1])
+        anwendung.auswahl_aktualisieren()
+        vorname = next(feld for feld in anwendung.vergleich_felder if feld.titel == "Vorname")
+        self.assertEqual((vorname.nami, vorname.easyverein, vorname.ergebnis),
+                         ("Ben", "Benjamin", "Abweichung"))
+        self.assertIn("1 mit Abweichungen", anwendung.vergleich_zusammenfassung.get())
+        self.assertEqual(anwendung.zusammenfassung_werte[VergleichStatus.ABWEICHUNG].get(), "1")
+        anwendung.filter["Datenvergleich"].set(VergleichStatus.ABWEICHUNG.value)
+        self.assertEqual(len(anwendung.tabelle.get_children()), 1)
+        self.assertEqual(anwendung.tabelle.item(anwendung.tabelle.get_children()[0], "values")[0], "2")
+
+    def test_doppelte_nami_nummer_ist_nicht_vergleichbar(self):
+        anwendung = self.anwendung
+        anwendung.mitglieder = [
+            Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv"),
+            Mitglied("1", "Ben", "Muster", None, "", "", "Aktiv"),
+        ]
+        anwendung.easy_ergebnisse.put((Abgleichsergebnis({
+            "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+        }, False, mitglieder={"1": EasyVereinMitglied()}), None, None))
+        anwendung.easy_ergebnis_pruefen()
+        self.assertTrue(anwendung.datenvergleiche["1"].unvollstaendig)
+        self.assertIn("mehrfach", anwendung.datenvergleiche["1"].grund)
+        self.assertEqual(anwendung._vergleich_status_fuer(anwendung.mitglieder[0]),
+                         "Nicht vollständig prüfbar")
+
+    def test_gleiche_vergleichsfelder_ausblenden_und_wieder_einblenden(self):
+        anwendung = self.anwendung
+        anwendung.mitglieder = [
+            Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv"),
+            Mitglied("2", "Ben", "Muster", None, "", "", "Aktiv"),
+        ]
+        gleich = Feldvergleich("Vorname", "Anna", "Anna", "Gleich")
+        anders = Feldvergleich("Ort", "A", "B", "Abweichung")
+        unklar = Feldvergleich("Stufe", "Ja", "Nicht verfügbar", "Nicht prüfbar")
+        anwendung.datenvergleiche = {
+            "1": Datenvergleich((gleich, anders, unklar)),
+            "2": Datenvergleich((gleich,)),
+        }
+        anwendung.easy_abgeglichen = True
+        anwendung.filter["Status"].set("Alle")
+        anwendung.anzeigen()
+        zeilen = anwendung.tabelle.get_children()
+        anwendung.tabelle.selection_set(zeilen[0])
+        anwendung.auswahl_aktualisieren()
+        self.assertTrue(anwendung.gleiche_daten_ausblenden.get())
+        self.assertEqual(anwendung.vergleich_felder, (anders, unklar))
+        self.assertEqual(len(anwendung.vergleich_detail_felder.winfo_children()), 2)
+
+        anwendung.gleiche_daten_check.invoke()
+        self.assertEqual(anwendung.vergleich_felder, (gleich, anders, unklar))
+        self.assertEqual(len(anwendung.vergleich_detail_felder.winfo_children()), 3)
+        anwendung.tabelle.selection_set(zeilen[1])
+        anwendung.auswahl_aktualisieren()
+        self.assertFalse(anwendung.gleiche_daten_ausblenden.get())
+        self.assertEqual(anwendung.vergleich_felder, (gleich,))
+
+        anwendung.gleiche_daten_check.invoke()
+        self.assertEqual(anwendung.vergleich_felder, ())
+        hinweis = anwendung.vergleich_detail_felder.winfo_children()[0]
+        self.assertIn("stimmen überein", hinweis["text"])
+        self.assertEqual(len(anwendung.datenvergleiche["2"].felder), 1)
+
+    def test_vergleichsdetails_sind_bei_mindestgroesse_umgebrochen_und_scrollbar(self):
+        anwendung = self.anwendung
+        anwendung.geometry("1040x680")
+        mitglied = Mitglied("1", "Anna", "Muster", None, "", "Rover", "Aktiv")
+        anwendung.mitglieder = [mitglied]
+        anwendung.easy_ergebnisse.put((Abgleichsergebnis({
+            "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value,
+        }, False, mitglieder={"1": EasyVereinMitglied(
+            vorname="Ein sehr langer Vorname mit mehreren Bestandteilen",
+            nachname="Muster", gruppen_ids=frozenset(),
+        )}), None, None))
+        anwendung.easy_ergebnis_pruefen()
+        anwendung.tabelle.selection_set(anwendung.tabelle.get_children()[0])
+        anwendung.auswahl_aktualisieren()
+        anwendung.update()
+        rahmen = anwendung.vergleich_detail_felder
+        for feld in rahmen.winfo_children():
+            for label in feld.winfo_children():
+                self.assertLessEqual(int(label["wraplength"]), rahmen.winfo_width())
+        anwendung.detail_canvas.yview_moveto(1)
+        anwendung.update()
+        self.assertAlmostEqual(anwendung.detail_canvas.yview()[1], 1.0)
+
+    def test_abgleichuebersicht_zaehlt_mitgliedschaftsstatusse(self):
         anwendung = self.anwendung
         anwendung.mitglieder = [
             Mitglied("1", "Anna", "Muster", None, "Normal", "Rover", "Aktiv"),
@@ -217,15 +395,168 @@ class AnmeldungTests(unittest.TestCase):
                 EasyVereinStatus.MEHRERE_TREFFER: "1",
                 EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR: "1",
                 EasyVereinStatus.MITGLIEDSNUMMER_FEHLT: "1",
+                VergleichStatus.ABWEICHUNG: "0",
             },
         )
-        self.assertEqual(str(anwendung.abweichungen_check["state"]), "normal")
-        anwendung.nur_abweichungen.set(True)
-        anwendung.anzeigen()
+
+    def test_datenvergleichsfilter_und_abweichungskpi_beruecksichtigen_ueberschneidungen(self):
+        anwendung = self.anwendung
+        anwendung.mitglieder = [
+            Mitglied(str(nr), name, "Muster", None, "", "", status)
+            for nr, name, status in (
+                (1, "Anna", "Aktiv"), (2, "Ben", "Aktiv"), (3, "Clara", "Aktiv"),
+                (4, "Dana", "Aktiv"), (5, "Eli", "Aktiv"), (6, "Frank", "Inaktiv"),
+            )
+        ]
+        gleich = Feldvergleich("Vorname", "A", "A", "Gleich")
+        anders = Feldvergleich("Ort", "A", "B", "Abweichung")
+        unklar = Feldvergleich("Stufe", "Ja", "Nicht verfügbar", "Nicht prüfbar")
+        anwendung.datenvergleiche = {
+            "1": Datenvergleich((gleich,)),
+            "2": Datenvergleich((anders,)),
+            "3": Datenvergleich((anders, unklar)),
+            "4": Datenvergleich((unklar,)),
+            "6": Datenvergleich((anders,)),
+        }
+        anwendung.easy_abgeglichen = True
+        anwendung.filter["Status"].set("Alle")
+        anwendung.zusammenfassung_aktualisieren()
+        self.assertEqual(anwendung.zusammenfassung_werte[VergleichStatus.ABWEICHUNG].get(), "2")
+        self.assertIn("2 nicht vollständig prüfbar", anwendung.vergleich_zusammenfassung.get())
+        for status, erwartet in (
+            (VergleichStatus.GLEICH, ["1"]),
+            (VergleichStatus.ABWEICHUNG, ["2", "3"]),
+            (VergleichStatus.UNVOLLSTAENDIG, ["3", "4"]),
+            (VergleichStatus.NICHT_VERGLICHEN, ["5", "6"]),
+        ):
+            with self.subTest(status=status):
+                anwendung.filter["Datenvergleich"].set(status.value)
+                self.assertEqual(
+                    [anwendung.tabelle.item(row, "values")[0]
+                     for row in anwendung.tabelle.get_children()],
+                    erwartet,
+                )
+                self.assertEqual(
+                    anwendung.zusammenfassung_werte[VergleichStatus.ABWEICHUNG].get(), "2"
+                )
+        anwendung.filter["Datenvergleich"].set(VergleichStatus.ABWEICHUNG.value)
+        anwendung.filter["Name"].set("Ben")
         self.assertEqual(
             [anwendung.tabelle.item(row, "values")[0] for row in anwendung.tabelle.get_children()],
-            ["2", "3", "4", ""],
+            ["2"],
         )
+        anwendung.easy_abgeglichen = False
+        anwendung.zusammenfassung_aktualisieren()
+        self.assertEqual(anwendung.zusammenfassung_werte[VergleichStatus.ABWEICHUNG].get(), "—")
+        self.assertEqual(anwendung.filter["Datenvergleich"].get(), "Alle")
+
+    def test_datenvergleichsfilter_und_kennzahlen_sind_bei_mindestgroesse_sichtbar(self):
+        anwendung = self.anwendung
+        anwendung.geometry("1040x680")
+        anwendung.easy_abgeglichen = True
+        anwendung.zusammenfassung_aktualisieren()
+        for variable in anwendung.zusammenfassung_werte.values():
+            variable.set("1234")
+        anwendung.update()
+        self.assertTrue(anwendung.datenvergleich_filter.winfo_ismapped())
+        self.assertFalse(anwendung.erweiterte_filter.winfo_ismapped())
+        self.assertLessEqual(
+            anwendung.datenvergleich_filter.winfo_rootx() + anwendung.datenvergleich_filter.winfo_width(),
+            anwendung.winfo_rootx() + anwendung.winfo_width(),
+        )
+        self.assertFalse(hasattr(anwendung, "abweichungen_check"))
+        def widgets(widget):
+            for kind in widget.winfo_children():
+                yield kind
+                yield from widgets(kind)
+
+        kennzahl_labels = [
+            widget for widget in widgets(anwendung)
+            if widget.winfo_class() == "TLabel" and widget.cget("style") in (
+                "MetricLabel.TLabel", "MetricValue.TLabel", "MetricDescription.TLabel"
+            )
+        ]
+        self.assertEqual(len(kennzahl_labels), 18)
+        for label in kennzahl_labels:
+            self.assertTrue(label.winfo_ismapped())
+            self.assertGreaterEqual(label.winfo_width(), label.winfo_reqwidth())
+            self.assertGreaterEqual(label.winfo_height(), label.winfo_reqheight())
+            self.assertLessEqual(
+                label.winfo_rootx() + label.winfo_width(),
+                anwendung.winfo_rootx() + anwendung.winfo_width(),
+            )
+            self.assertLessEqual(
+                label.winfo_rooty() + label.winfo_height(),
+                anwendung.winfo_rooty() + anwendung.winfo_height(),
+            )
+        self.assertTrue(anwendung.tabelle.winfo_ismapped())
+        self.assertGreaterEqual(anwendung.tabelle.winfo_height(), 80)
+        anwendung.weitere_filter_button.invoke()
+        anwendung.update()
+        self.assertTrue(anwendung.datenvergleich_filter.winfo_ismapped())
+        self.assertGreaterEqual(anwendung.tabelle.winfo_height(), 70)
+
+    def _kennzahlentexte_pruefen(self):
+        anwendung = self.anwendung
+
+        def widgets(widget):
+            for kind in widget.winfo_children():
+                yield kind
+                yield from widgets(kind)
+
+        for breite, wert in ((1600, "1"), (1040, "1234"), (1600, "1234")):
+            with self.subTest(breite=breite, wert=wert):
+                for variable in anwendung.zusammenfassung_werte.values():
+                    variable.set(wert)
+                anwendung.geometry(f"{breite}x780")
+                anwendung.update()
+                labels = [
+                    widget for widget in widgets(anwendung)
+                    if widget.winfo_class() == "TLabel" and widget.cget("style") in (
+                        "MetricLabel.TLabel", "MetricDescription.TLabel"
+                    )
+                ]
+                self.assertEqual(len(labels), 12)
+                for label in labels:
+                    schrift = tkfont.Font(
+                        root=anwendung, font=anwendung.style.lookup(label.cget("style"), "font")
+                    )
+                    text = label.cget("text")
+                    wraplength = int(label.cget("wraplength"))
+                    self.assertGreaterEqual(
+                        wraplength, max(schrift.measure(wort) for wort in text.split()), text
+                    )
+                    self.assertGreaterEqual(label.winfo_width(), label.winfo_reqwidth(), text)
+                    self.assertLessEqual(
+                        label.winfo_rootx() + label.winfo_width(),
+                        label.master.winfo_rootx() + label.master.winfo_width(),
+                        text,
+                    )
+                    if label.cget("style") == "MetricLabel.TLabel":
+                        wert_label = next(
+                            kind for kind in label.master.winfo_children()
+                            if kind.cget("style") == "MetricValue.TLabel"
+                        )
+                        self.assertLessEqual(
+                            label.winfo_rootx() + label.winfo_width(),
+                            wert_label.winfo_rootx(), text,
+                        )
+                        verfuegbar = wert_label.winfo_rootx() - label.winfo_rootx() - 4
+                    else:
+                        kopf = next(
+                            kind for kind in label.master.winfo_children()
+                            if kind.winfo_class() == "TFrame"
+                        )
+                        verfuegbar = kopf.winfo_width()
+                    self.assertGreaterEqual(wraplength, min(schrift.measure(text), verfuegbar), text)
+
+    def test_kennzahlentexte_nutzen_die_verfuegbare_breite_ohne_worttrennung(self):
+        self._kennzahlentexte_pruefen()
+
+    def test_kennzahlentexte_bei_begrenzter_fensterbreite(self):
+        self.anwendung.maxsize(1040, 780)
+        self._kennzahlentexte_pruefen()
+        self.assertEqual(self.anwendung.winfo_width(), 1040)
 
     def test_easyverein_statusfilter_unterscheidet_ungeprueft_und_nicht_abgeglichen(self):
         anwendung = self.anwendung
@@ -341,13 +672,13 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.filter["easyVerein-Status"].set(
             EasyVereinStatus.KEINE_AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
         )
-        anwendung.nur_abweichungen.set(True)
+        anwendung.filter["Datenvergleich"].set(VergleichStatus.ABWEICHUNG.value)
         anwendung.filter_zuruecksetzen()
         self.assertEqual(anwendung.filter["Name"].get(), "")
         self.assertEqual(anwendung.filter["Stufe"].get(), "Alle")
         self.assertEqual(anwendung.filter["Status"].get(), "Alle")
         self.assertEqual(anwendung.filter["easyVerein-Status"].get(), "Alle")
-        self.assertFalse(anwendung.nur_abweichungen.get())
+        self.assertEqual(anwendung.filter["Datenvergleich"].get(), "Alle")
         self.assertEqual(len(anwendung.tabelle.get_children()), 2)
 
     def test_markierte_zeile_kopieren(self):
@@ -362,7 +693,7 @@ class AnmeldungTests(unittest.TestCase):
             anwendung.zeile_kopieren()
         leeren.assert_called_once()
         kopieren.assert_called_once_with(
-            "123\tAnna\tMuster\t\tNormal\tRover\t"
+            "123\tAnna\tMuster\t\tNormal\tRover\tNicht verglichen\t"
             f"{EasyVereinStatus.NOCH_NICHT_GEPRUEFT.value}"
         )
         self.assertIn("Zeile", anwendung.meldung.get())
@@ -513,7 +844,9 @@ class AnmeldungTests(unittest.TestCase):
         self.assertEqual(anwendung.easy_status, {})
         with patch("app.mitgliedsnummern_laden", return_value=Abgleichsergebnis({}, False)) as laden:
             anwendung.easy_im_hintergrund("test-token")
-        laden.assert_called_once_with("test-token", feldname="Neue Nummer")
+        laden.assert_called_once_with(
+            "test-token", feldname="Neue Nummer", nummern=set(), gruppen_ids={42}
+        )
 
     def test_gruppen_abruf_behaelt_nicht_mehr_verfuegbare_zuordnung(self):
         anwendung = self.anwendung
@@ -666,7 +999,10 @@ class AnmeldungTests(unittest.TestCase):
         try:
             anwendung.update()
             self.assertEqual(anwendung.winfo_width(), 1320)
+            anwendung.tabelle.xview_moveto(1)
+            anwendung.update()
             self.assertAlmostEqual(anwendung.tabelle.xview()[1], 1.0)
+            anwendung.tabelle.xview_moveto(0)
             inhalt = anwendung.notebook.master.master
             inhalt.sashpos(0, 600)
             anwendung.update()
@@ -738,7 +1074,7 @@ class AnmeldungTests(unittest.TestCase):
         self.assertFalse(anwendung.laeuft)
         self.assertEqual(anwendung._ausgewaehlte_gruppen(), {"Rover": Gruppe(42, "Rover")})
 
-    def test_nur_gruppenaenderung_erhaelt_abgleich(self):
+    def test_gruppenaenderung_setzt_abgleich_zurueck(self):
         anwendung = self.anwendung
         anwendung.einstellungen_oeffnen()
         anwendung.easy_abgeglichen = True
@@ -747,8 +1083,9 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.gruppen_auswahl["Rover"].set("Rover (ID 42)")
         with patch("app.einstellungen_speichern"):
             anwendung.einstellungen_anwenden()
-        self.assertTrue(anwendung.easy_abgeglichen)
-        self.assertIn("1", anwendung.easy_status)
+        self.assertFalse(anwendung.easy_abgeglichen)
+        self.assertEqual(anwendung.easy_status, {})
+        self.assertIn("erneut", anwendung.meldung.get())
 
     def test_speicherfehler_aendert_weder_einstellungen_noch_abgleich(self):
         anwendung = self.anwendung
