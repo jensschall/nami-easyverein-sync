@@ -1,3 +1,4 @@
+import json
 import unittest
 from datetime import date
 from unittest.mock import MagicMock, patch
@@ -55,6 +56,7 @@ def anlage_session(*, kontakte=None, zuordnungen=None):
     def erstellt(daten):
         antwort = MagicMock(status_code=201)
         antwort.json.return_value = daten
+        antwort.text = json.dumps(daten)
         return antwort
     session.post.side_effect = [
         erstellt({"id": 11}), erstellt({"id": 22}),
@@ -159,6 +161,20 @@ class AnlageTests(unittest.TestCase):
         with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             return mitglied_anlegen("test-token", daten or anlage_daten())
+
+    def test_anlage_erfasst_payload_und_antwort_jedes_schrittes(self):
+        session = anlage_session()
+        vorgaenge = []
+        with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
+            factory.return_value.__enter__.return_value = session
+            mitglied_anlegen("test-token", anlage_daten(), beobachter=lambda *v: vorgaenge.append(v))
+        self.assertEqual(len(vorgaenge), 4)
+        self.assertEqual([v[2] for v in vorgaenge], [
+            "contact-details", "member", "member-custom-field-assignment/bulk-create",
+            "member-group-assignment",
+        ])
+        self.assertEqual(vorgaenge[1][3]["contact_details"], 11)
+        self.assertEqual(json.loads(vorgaenge[1][5]), {"id": 22})
 
     def test_anlage_schreibt_kontakt_mitglied_nummer_und_gruppe(self):
         session = anlage_session()
@@ -391,10 +407,11 @@ class EasyVereinTests(unittest.TestCase):
                         {"member_group": f"{BASE}/member-group/4", "start": None, "end": None}
                     ]}]),
         ]
+        rohdaten = {}
         with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
             result = mitgliedsnummern_laden(
-                "test-token", date(2026, 12, 22), nummern={"123", "456"}
+                "test-token", date(2026, 12, 22), nummern={"123", "456"}, rohdaten=rohdaten,
             )
         self.assertEqual(set(result.mitglieder), {"123"})
         daten = result.mitglieder["123"]
@@ -407,6 +424,11 @@ class EasyVereinTests(unittest.TestCase):
         self.assertIn("contact_details{first_name", query)
         self.assertIn("member_groups{member_group,start,end}", query)
         self.assertEqual(params["id__in"], "1")
+        self.assertEqual(rohdaten["123"]["Mitgliedschaft"], [mitglied(1)])
+        self.assertEqual(rohdaten["123"]["Feldzuordnungen"], [zuordnung(1, "123")])
+        self.assertEqual(rohdaten["123"]["Vergleichsdaten"][0]["contact_details"], kontakt)
+        self.assertIn("nicht eindeutig", rohdaten["456"]["Hinweis"])
+        self.assertNotIn("Mitgliedschaft", rohdaten["456"])
 
     def test_fehlende_felder_sind_nicht_bekannt_und_fremde_gruppenreferenz_fehlerhaft(self):
         fremde_gruppe = [{"member_group": "https://example.org/member-group/4",
@@ -585,7 +607,7 @@ class EasyVereinTests(unittest.TestCase):
     def test_fehlende_mitgliedsreferenzen_werden_als_ungeklaert_gemeldet(self):
         session = MagicMock()
         ohne_mitglied = [
-            {**zuordnung(11, "123"), "user_object": None},
+            {**zuordnung(11, " 123 "), "user_object": None},
             {**zuordnung(12, "456"), "user_object": None},
             {**zuordnung(13, ""), "user_object": None},
         ]
@@ -594,9 +616,10 @@ class EasyVereinTests(unittest.TestCase):
             seite([mitglied(1)]),
             seite([zuordnung(1, "123"), *ohne_mitglied]),
         ]
+        rohdaten = {}
         with patch("nami_easyverein_sync.easyverein_service.requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
-            result = mitgliedsnummern_laden("test-token")
+            result = mitgliedsnummern_laden("test-token", unzugeordnete_rohdaten=rohdaten)
         self.assertEqual(result.status, {
             "123": EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR.value,
             "456": EasyVereinStatus.STATUS_NICHT_FESTSTELLBAR.value,
@@ -607,6 +630,11 @@ class EasyVereinTests(unittest.TestCase):
             FeldzuordnungOhneMitglied(12, "456"),
             FeldzuordnungOhneMitglied(13, ""),
         ))
+        self.assertEqual(set(rohdaten), {11, 12, 13})
+        self.assertEqual(rohdaten[11]["Feldzuordnung"], ohne_mitglied[0])
+        self.assertEqual(rohdaten[13]["Feldzuordnung"], ohne_mitglied[2])
+        self.assertEqual(rohdaten[11]["Mitgliedsnummernfeld"]["id"], 7)
+        self.assertNotIn(1, rohdaten)
 
     def test_ungueltige_nichtleere_mitgliedsreferenz_bleibt_fehler(self):
         session = MagicMock()

@@ -102,6 +102,50 @@ Mitgliederliste zeigt der Fortschrittsbalken, wie viele Mitglieder vollständig
 verarbeitet sind. Der easyVerein-Abgleich ist erst nach vollständigem Laden
 verfügbar.
 
+== API-Daten einsehen
+
+Nach *Mitglieder laden* ein Mitglied auswählen und *API-Daten* öffnen. Der Reiter
+*NaMi* zeigt die abgerufenen Mitglieds- und Tätigkeitsdaten. Nach *Mit easyVerein
+abgleichen* zeigt der Reiter *easyVerein* die für dieses Mitglied sicher
+zuordenbaren Daten aus dem Abgleich, einschließlich Mitgliedschaft,
+Feldzuordnung und gegebenenfalls Kontakt- und Gruppendaten. Bei mehrdeutiger
+Zuordnung erklärt ein Hinweis, weshalb keine Daten zugeordnet werden.
+Antworten mit mehreren Mitgliedern erscheinen nur als mitgliedsbezogene
+Ausschnitte. Es werden keine zusätzlichen Daten für die Anzeige abgerufen;
+insbesondere fragt der easyVerein-Abgleich nur ausgewählte Felder ab. Nicht
+abgerufene oder nicht lesbare Angaben sind deshalb nicht enthalten.
+Im Reiter *Feldzuordnungen ohne Mitglied* lässt sich ebenfalls ein Eintrag
+auswählen und über *API-Daten* einsehen. Die Ansicht zeigt die beim Abgleich
+abgerufene Feldzuordnung und das zugehörige Mitgliedsnummernfeld, aber keine
+Mitgliedsdaten: Die Feldzuordnung hat keine lesbare Mitgliedsreferenz.
+JSON-Daten werden als standardmäßig vollständig aufgeklappter Baum dargestellt.
+Objekte und Listen lassen sich auch zuklappen. Daneben zeigt *Rohtext
+(formatiert)* dieselben Daten einschließlich der angezeigten Metadaten als
+formatiertes JSON; die Darstellung entspricht nicht zwingend dem ursprünglichen
+Zeichenformat der API-Antwort. Die Breite der Ansichten lässt sich über den
+Trennbalken ändern. `Strg+C` kopiert im Baum den Wert des ausgewählten Knotens;
+bei Objekten und Listen wird der gesamte ausgewählte Teilbaum kopiert.
+
+Unter *Schreibvorgänge* stehen die einzelnen API-Anfragen zur Anlage oder
+Änderung dieses Mitglieds: Zeitpunkt, System, Methode, Endpunkt, gesendeter
+Body, HTTP-Status und Antwort-Body. Auch fehlgeschlagene und bereits bestätigte
+Teilschritte bleiben sichtbar. Bei einem Timeout kann eine Antwort fehlen;
+das bedeutet nicht, dass die Anfrage im Zielsystem wirkungslos war. Ein leerer
+Antwort-Body wird gesondert angezeigt. *API-Sitzungsverlauf* öffnet den
+Schreibverlauf aller Mitglieder auch dann, wenn ein Mitglied nach dem Neuladen
+nicht mehr in der Liste steht. Antworten, die kein JSON enthalten, erscheinen
+als Textwert im Baum.
+
+Die Daten enthalten personenbezogene und möglicherweise besonders vertrauliche
+Angaben. Sie bleiben ausschließlich für die laufende Programmsitzung im
+Arbeitsspeicher und werden nicht automatisch als Datei oder Protokoll
+gespeichert. Zugangsdaten, bekannte Schlüssel und Authentifizierungsfelder
+werden geschützt; HTTP-Header und Cookies werden nicht aufgezeichnet. Wer
+Daten manuell kopiert, ist für deren vertrauliche Behandlung verantwortlich.
+Ein neuer Ladevorgang verwirft die bisherigen Leseansichten; bei einem Fehler
+werden sie nicht als aktuell angezeigt. Der Schreibverlauf bleibt bis zum
+Programmende erhalten.
+
 == Umfang des easyVerein-Abgleichs
 
 Der Abgleich ist nur lesend. Der easyVerein-Status ergibt sich aus der DPSG-Mitgliedsnummer

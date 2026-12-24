@@ -2,6 +2,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 
+from .api_daten import Schreibbeobachter
 from .easyverein_service import (
     AktuelleGruppenzuordnung, EasyVereinMitglied, EasyVereinStatus,
     einzelmitglied_laden, kontakt_eindeutig_pruefen, mitgliedsaenderungen_schreiben,
@@ -174,6 +175,7 @@ def _konflikt_beschreiben(vorher: Momentaufnahme, aktuell: Momentaufnahme) -> st
 def aenderungen_ausfuehren(
     zugang: tuple[str, str], schluessel: str, einstellungen: Einstellungen,
     vorher: Momentaufnahme, auswahl: Auswahl, *, fortschritt: Callable[[str], None] | None = None,
+    beobachter: Schreibbeobachter | None = None,
 ) -> tuple[str, ...]:
     """Prüft, schreibt und überprüft explizit ausgewählte Änderungen."""
     auswahl_pruefen(vorher, auswahl, einstellungen)
@@ -203,13 +205,19 @@ def aenderungen_ausfuehren(
         if nami_felder:
             if fortschritt:
                 fortschritt("NaMi: ausgewählte Felder werden geändert …")
-            mitglied_aktualisieren(*zugang, vorher.nami, nami_felder)
+            if beobachter is None:
+                mitglied_aktualisieren(*zugang, vorher.nami, nami_felder)
+            else:
+                mitglied_aktualisieren(*zugang, vorher.nami, nami_felder, beobachter=beobachter)
             abgeschlossen.append("NaMi-Mitglied")
         if easy_felder or auswahl.entfernen or auswahl.hinzufuegen:
             schritt = "easyVerein-Änderungen"
+            optionen = {"fortschritt": fortschritt}
+            if beobachter is not None:
+                optionen["beobachter"] = beobachter
             abgeschlossen.extend(mitgliedsaenderungen_schreiben(
                 schluessel, vorher.easy.id, vorher.easy.kontakt_id, easy_felder,
-                auswahl.entfernen, auswahl.hinzufuegen, fortschritt=fortschritt,
+                auswahl.entfernen, auswahl.hinzufuegen, **optionen,
             ))
         schritt = "Nachprüfung"
         if fortschritt:

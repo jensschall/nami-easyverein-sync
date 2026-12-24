@@ -1,8 +1,10 @@
+import json
 import queue
 import threading
 import tkinter as tk
 from collections import Counter
 from datetime import date, datetime
+from tkinter import font as tkfont
 from tkinter import messagebox, simpledialog, ttk
 
 from requests import HTTPError
@@ -18,6 +20,169 @@ from ..einstellungen import STUFEN
 from ..nami_service import stufen
 from ..vergleich import daten_vergleichen
 from .hilfen import fenstergroesse_an_bildschirm_anpassen, widget_im_canvas_sichtbar
+
+
+class ApiDatenDialog(simpledialog.Dialog):
+    def __init__(
+        self, parent, speicher, mitglied_id=None, titel="API-Sitzungsverlauf", *,
+        feldzuordnung_id=None,
+    ):
+        self.speicher = speicher
+        self.mitglied_id = mitglied_id
+        self.feldzuordnung_id = feldzuordnung_id
+        super().__init__(parent, title=titel)
+
+    def body(self, master):
+        fenstergroesse_an_bildschirm_anpassen(self, 900, 650, 500, 350)
+        self.after_idle(lambda: master.pack_configure(fill="both", expand=True))
+        ttk.Label(
+            master, text="Personenbezogene Daten – nur während dieser Programmsitzung verfügbar.",
+        ).pack(anchor="w", padx=8, pady=4)
+        tabs = ttk.Notebook(master)
+        tabs.pack(fill="both", expand=True, padx=8, pady=4)
+        tabs.enable_traversal()
+        if self.feldzuordnung_id is not None:
+            self._lesedaten_tab(
+                tabs, "easyVerein", ("feldzuordnung", self.feldzuordnung_id),
+                "Feldzuordnung ohne lesbare Mitgliedsreferenz; Listen können Ausschnitte sein.",
+                "Keine aktuellen Daten verfügbar. Bitte den easyVerein-Abgleich erneut durchführen.",
+            )
+            return
+        if self.mitglied_id is not None:
+            for system in ("NaMi", "easyVerein"):
+                self._lesedaten_tab(
+                    tabs, system, self.mitglied_id,
+                    "Mitgliedsbezogene Originaldaten; Listen können Ausschnitte sein.",
+                    "Keine aktuellen, eindeutig zuordenbaren Daten verfügbar. "
+                    "Bitte Mitglieder laden und gegebenenfalls den easyVerein-Abgleich durchführen.",
+                )
+        vorgaenge = {}
+        for index, eintrag in enumerate(self.speicher.vorgaenge(self.mitglied_id), start=1):
+            if eintrag.antwort is None:
+                antwort = "Keine Antwort erhalten"
+                antwort_titel = "Antwort"
+            elif eintrag.antwort == "":
+                antwort = "Leerer Antwort-Body"
+                antwort_titel = "Antwort"
+            else:
+                try:
+                    antwort = json.loads(eintrag.antwort)
+                    antwort_titel = "Antwort"
+                except json.JSONDecodeError:
+                    antwort = eintrag.antwort
+                    antwort_titel = "Antwort (kein JSON)"
+            titel = (f"{index}. {eintrag.zeit.strftime('%d.%m.%Y %H:%M:%S %z')} · "
+                     f"{eintrag.mitglied} · {eintrag.system} {eintrag.methode}")
+            vorgaenge[titel] = {
+                "Endpunkt": eintrag.endpunkt,
+                "HTTP-Status": eintrag.status if eintrag.status is not None else "Keine Antwort",
+                **({"Fehler": eintrag.fehler} if eintrag.fehler else {}),
+                "Payload": eintrag.payload if eintrag.payload is not None else "Kein Request-Body",
+                antwort_titel: antwort,
+            }
+        self._tab(tabs, "Schreibvorgänge", vorgaenge or {
+            "Hinweis": "In dieser Sitzung wurden keine Schreibanfragen erfasst."
+        })
+
+    def _lesedaten_tab(self, tabs, system, schluessel, hinweis, fehlt):
+        eintrag = self.speicher.lesedaten(system, schluessel)
+        if eintrag is None:
+            inhalt = {"Hinweis": fehlt}
+        else:
+            inhalt = {
+                "Abruf": eintrag[0].strftime("%d.%m.%Y %H:%M:%S %z"),
+                "Hinweis": hinweis,
+                "Daten": eintrag[1],
+            }
+        self._tab(tabs, system, inhalt)
+
+    @staticmethod
+    def _tab(notebook, titel, inhalt):
+        rahmen = ttk.Frame(notebook)
+        notebook.add(rahmen, text=titel)
+        teilung = ttk.Panedwindow(rahmen, orient="horizontal")
+        teilung.pack(fill="both", expand=True)
+        baum_rahmen = ttk.LabelFrame(teilung, text="Baum")
+        roh_rahmen = ttk.LabelFrame(teilung, text="Rohtext (formatiert)")
+        teilung.add(baum_rahmen, weight=1)
+        teilung.add(roh_rahmen, weight=1)
+        for bereich in (baum_rahmen, roh_rahmen):
+            bereich.columnconfigure(0, weight=1)
+            bereich.rowconfigure(0, weight=1)
+
+        def teilung_einrichten(_event):
+            teilung.unbind("<Map>")
+            teilung.after_idle(lambda: teilung.sashpos(0, teilung.winfo_width() // 2))
+
+        teilung.bind("<Map>", teilung_einrichten)
+        baum = ttk.Treeview(
+            baum_rahmen, columns=("wert",), show="tree headings", selectmode="browse",
+        )
+        baum.heading("#0", text="Schlüssel")
+        baum.heading("wert", text="Wert")
+        baum.column("#0", width=300, minwidth=150, stretch=False)
+        baum.column("wert", width=500, minwidth=150, stretch=False)
+        y = ttk.Scrollbar(baum_rahmen, orient="vertical", command=baum.yview)
+        x = ttk.Scrollbar(baum_rahmen, orient="horizontal", command=baum.xview)
+        baum.configure(yscrollcommand=y.set, xscrollcommand=x.set)
+        baum.grid(row=0, column=0, sticky="nsew")
+        y.grid(row=0, column=1, sticky="ns")
+        x.grid(row=1, column=0, sticky="ew")
+        werte = {}
+        schrift = tkfont.nametofont("TkDefaultFont", root=baum)
+        schluesselbreite, wertbreite = 300, 500
+        stapel = [("", iter(inhalt.items()))]
+        while stapel:
+            eltern, eintraege = stapel[-1]
+            try:
+                schluessel, wert = next(eintraege)
+            except StopIteration:
+                stapel.pop()
+                continue
+            sammlung = isinstance(wert, (dict, list))
+            anzeige = ("" if wert else json.dumps(wert, ensure_ascii=False)) if sammlung else (
+                json.dumps(wert, ensure_ascii=False)
+            )
+            schluesselbreite = max(schluesselbreite, min(
+                2000, schrift.measure(str(schluessel)[:256]) + 24 * len(stapel) + 10,
+            ))
+            wertbreite = max(wertbreite, min(30000, schrift.measure(anzeige[:4096]) + 20))
+            id_ = baum.insert(eltern, "end", text=str(schluessel), values=(anzeige,),
+                              open=sammlung)
+            werte[id_] = wert
+            if isinstance(wert, dict):
+                stapel.append((id_, iter(wert.items())))
+            elif isinstance(wert, list):
+                stapel.append((id_, ((f"[{i}]", v) for i, v in enumerate(wert))))
+
+        baum.column("#0", width=schluesselbreite)
+        baum.column("wert", width=wertbreite)
+        baum.bind("<Control-c>", lambda _event: ApiDatenDialog._knoten_kopieren(baum, werte))
+        baum.bind("<Control-C>", lambda _event: ApiDatenDialog._knoten_kopieren(baum, werte))
+
+        rohtext = tk.Text(roh_rahmen, wrap="none", font="TkFixedFont", width=20, height=1)
+        roh_y = ttk.Scrollbar(roh_rahmen, orient="vertical", command=rohtext.yview)
+        roh_x = ttk.Scrollbar(roh_rahmen, orient="horizontal", command=rohtext.xview)
+        rohtext.configure(yscrollcommand=roh_y.set, xscrollcommand=roh_x.set)
+        rohtext.grid(row=0, column=0, sticky="nsew")
+        roh_y.grid(row=0, column=1, sticky="ns")
+        roh_x.grid(row=1, column=0, sticky="ew")
+        rohtext.insert("1.0", json.dumps(inhalt, ensure_ascii=False, indent=2))
+        rohtext.configure(state="disabled")
+
+    @staticmethod
+    def _knoten_kopieren(baum, werte):
+        auswahl = baum.selection()
+        if auswahl:
+            wert = werte[auswahl[0]]
+            text = wert if isinstance(wert, str) else json.dumps(wert, ensure_ascii=False, indent=2)
+            baum.clipboard_clear()
+            baum.clipboard_append(text)
+        return "break"
+
+    def buttonbox(self):
+        ttk.Button(self, text="Schließen", command=self.cancel).pack(pady=8)
+        self.bind("<Escape>", self.cancel)
 
 
 class UngespeicherteEinstellungenDialog(simpledialog.Dialog):
@@ -49,10 +214,11 @@ class UngespeicherteEinstellungenDialog(simpledialog.Dialog):
 
 
 class MitgliedAnlegenDialog(simpledialog.Dialog):
-    def __init__(self, parent, mitglied, einstellungen, schluessel):
+    def __init__(self, parent, mitglied, einstellungen, schluessel, beobachter=None):
         self.mitglied = mitglied
         self.einstellungen = einstellungen
         self.schluessel = schluessel
+        self.beobachter = beobachter
         self.ereignisse = queue.Queue()
         self.laeuft = False
         self.schreibversuch = False
@@ -389,9 +555,11 @@ class MitgliedAnlegenDialog(simpledialog.Dialog):
 
     def _anlage_im_hintergrund(self, daten):
         try:
+            optionen = {"beobachter": self.beobachter} if self.beobachter is not None else {}
             mitglied_anlegen(
                 self.schluessel, daten, feldname=self.einstellungen.feldname,
                 fortschritt=lambda text: self.ereignisse.put(("fortschritt", text)),
+                **optionen,
             )
         except AnlageFehler as fehler:
             self.ereignisse.put(("fehler", str(fehler), fehler.schreibversuch))
@@ -496,11 +664,12 @@ class AenderungsVorschauDialog(simpledialog.Dialog):
 
 
 class AbweichungenBearbeitenDialog(simpledialog.Dialog):
-    def __init__(self, parent, nummer, zugang, schluessel, einstellungen):
+    def __init__(self, parent, nummer, zugang, schluessel, einstellungen, beobachter=None):
         self.nummer = nummer
         self.zugang = zugang
         self.schluessel = schluessel
         self.einstellungen = einstellungen
+        self.beobachter = beobachter
         self.ereignisse = queue.Queue()
         self.laeuft = False
         self.schreibversuch = False
@@ -958,15 +1127,19 @@ class AbweichungenBearbeitenDialog(simpledialog.Dialog):
         self.status.set("Änderungen werden geprüft …")
         self._starten(self._schreiben_im_hintergrund, (
             self.ereignisse, self.zugang, self.schluessel, self.einstellungen,
-            self.momentaufnahme, auswahl,
+            self.momentaufnahme, auswahl, self.beobachter,
         ))
 
     @staticmethod
-    def _schreiben_im_hintergrund(ereignisse, zugang, schluessel, einstellungen, snapshot, auswahl):
+    def _schreiben_im_hintergrund(
+        ereignisse, zugang, schluessel, einstellungen, snapshot, auswahl, beobachter=None,
+    ):
         try:
+            optionen = {"beobachter": beobachter} if beobachter is not None else {}
             aenderungen_ausfuehren(
                 zugang, schluessel, einstellungen, snapshot, auswahl,
                 fortschritt=lambda text: ereignisse.put(("fortschritt", text)),
+                **optionen,
             )
         except Schreibfehler as fehler:
             ereignisse.put(("schreibfehler", str(fehler)))
