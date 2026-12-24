@@ -7,12 +7,15 @@ from datetime import date
 from functools import partial
 from time import perf_counter
 
+import requests
 from keyring.backends.Windows import WinVaultKeyring
 from marshmallow import ValidationError, fields
 from pynami.constants import DEFAULT_PARAMS, URLS
 from pynami.nami import NaMi
 from pynami.schemas.activity import ActivitySchema, SearchActivitySchema
 from pynami.schemas.mgl import MitgliedSchema, SearchMitgliedSchema
+
+from .api_daten import Schreibbeobachter, schreibanfrage
 
 
 _SERVICE = "NaMi-Mitgliederliste"
@@ -108,21 +111,33 @@ def _text(value: object) -> str:
     return "" if value is None else str(value).strip()
 
 
-def _mitgliederseite(nami: NaMi, page: int, start: int):
+def _mitgliederseite(nami: NaMi, page: int, start: int, rohseiten: list | None = None):
+    pruefen = nami._check_response
+    if rohseiten is not None:
+        def erfassen(antwort):
+            daten = pruefen(antwort)
+            if isinstance(daten, list):
+                rohseiten.extend(daten)
+            return daten
+        nami._check_response = erfassen
     try:
-        return nami.search_all(page=page, start=start, limit=500)
-    except ValidationError as fehler:
-        meldungen = fehler.messages
-        if not isinstance(meldungen, dict) or not any(
-            isinstance(meldung, dict) and "entries_geburtsDatum" in meldung
-            for meldung in meldungen.values()
-        ):
-            raise
-        url = URLS["SEARCH_ALL"].format(gruppierung=nami.grpId)
-        antwort = nami._check_response(nami.s.get(
-            url, params={"page": page, "start": start, "limit": 500},
-        ))
-        return _SuchSchemaMitLeeremGeburtsdatum().load(antwort, many=True)
+        try:
+            return nami.search_all(page=page, start=start, limit=500)
+        except ValidationError as fehler:
+            meldungen = fehler.messages
+            if not isinstance(meldungen, dict) or not any(
+                isinstance(meldung, dict) and "entries_geburtsDatum" in meldung
+                for meldung in meldungen.values()
+            ):
+                raise
+            url = URLS["SEARCH_ALL"].format(gruppierung=nami.grpId)
+            antwort = nami._check_response(nami.s.get(
+                url, params={"page": page, "start": start, "limit": 500},
+            ))
+            return _SuchSchemaMitLeeremGeburtsdatum().load(antwort, many=True)
+    finally:
+        if rohseiten is not None:
+            nami._check_response = pruefen
 
 
 _SCHREIBFELDER = {
@@ -133,6 +148,7 @@ _SCHREIBFELDER = {
 
 def mitglied_aktualisieren(
     nummer: str, passwort: str, erwartet: Mitglied, aenderungen: dict[str, str | date | None],
+    *, beobachter: Schreibbeobachter | None = None,
 ) -> None:
     """Aktualisiert ausgewählte Felder nach erneuter Prüfung des NaMi-Datensatzes."""
     if (type(erwartet.id) is not int or erwartet.id <= 0 or not aenderungen
@@ -175,7 +191,11 @@ def mitglied_aktualisieren(
         for feld, wert in aenderungen.items():
             setattr(objekt, _SCHREIBFELDER[feld], wert)
         inhalt = _MitgliedSchemaMitLeerenDaten().dump(objekt)
-        nami._check_response(nami.s.request("PUT", url, json=inhalt))
+        antwort = schreibanfrage(
+            lambda: nami.s.request("PUT", url, json=inhalt),
+            beobachter, "NaMi", "PUT", url, inhalt,
+        )
+        nami._check_response(antwort)
     finally:
         DEFAULT_PARAMS.clear()
         DEFAULT_PARAMS.update(page=1, start=0, limit=10000)
@@ -201,6 +221,7 @@ def stufen(mitglied: Mitglied) -> tuple[str, ...]:
 def aktive_taetigkeiten(
     nami: NaMi, mitglied_id: int, heute: date, *,
     statistik: NaMiLadeStatistik | None = None,
+    rohdaten: dict | None = None,
 ) -> Iterator[tuple[int, int | None]]:
     """Liefert aktive Tätigkeiten des Mitglieds in der eigenen Gruppierung."""
     url = f"{URLS['MGL_TAETIGKEITEN']}{mitglied_id}/"
@@ -209,9 +230,14 @@ def aktive_taetigkeiten(
     page = 1
     while True:
         with _anfrage_messen(statistik.taetigkeitslisten if statistik else None):
-            antwort = nami._check_response(nami.s.get(
+            response = nami.s.get(
                 f"{url}flist", params={"page": page, "start": start, "limit": 500}
-            ))
+            )
+            antwort = nami._check_response(response)
+        if rohdaten is not None:
+            rohdaten["Tätigkeitslisten"].append(
+                response.json() if isinstance(response, requests.Response) else antwort
+            )
         if not antwort:
             return
         for eintrag in antwort:
@@ -231,7 +257,12 @@ def aktive_taetigkeiten(
             if taetigkeit.aktivVon > heute or (taetigkeit.aktivBis and taetigkeit.aktivBis < heute):
                 continue
             with _anfrage_messen(statistik.taetigkeitsdetails if statistik else None):
-                details = nami._check_response(nami.s.get(f"{url}{taetigkeit.id}"))
+                response = nami.s.get(f"{url}{taetigkeit.id}")
+                details = nami._check_response(response)
+            if rohdaten is not None:
+                rohdaten["Tätigkeitsdetails"].append(
+                    response.json() if isinstance(response, requests.Response) else details
+                )
             zuordnung = ActivitySchema(only=("taetigkeitId", "gruppierungId")).load(
                 {key: details[key] for key in ("taetigkeitId", "gruppierungId")}
             )
@@ -259,6 +290,7 @@ def mitglieder_laden(
     fortschritt: Callable[[NaMiFortschritt], None] | None = None,
     messung: Callable[[NaMiLadeStatistik], None] | None = None,
     zielnummer: str | None = None,
+    rohdaten: dict[int, dict] | None = None,
 ) -> list[Mitglied]:
     """Lädt aktive Mitglieder; bei Zielnummer nur passende Detail- und Tätigkeitsdaten."""
     nami = NaMi(config={})
@@ -277,11 +309,12 @@ def mitglieder_laden(
         start = 0
         heute = date.today()
         suchergebnisse = []
+        rohseiten: list = []
         nummern: Counter[str] = Counter()
         while True:
             DEFAULT_PARAMS.clear()
             with _anfrage_messen(statistik.mitgliedersuche):
-                eintraege = _mitgliederseite(nami, page, start)
+                eintraege = _mitgliederseite(nami, page, start, rohseiten if rohdaten is not None else None)
             if not eintraege:
                 break
             for eintrag in eintraege:
@@ -303,17 +336,36 @@ def mitglieder_laden(
         gesamt = len(suchergebnisse)
         if fortschritt is not None:
             fortschritt(NaMiFortschritt(0, gesamt))
+        roh_nach_id: dict[int, list] = {}
+        for eintrag_roh in rohseiten:
+            if isinstance(eintrag_roh, dict) and type(eintrag_roh.get("id")) is int:
+                roh_nach_id.setdefault(eintrag_roh["id"], []).append(eintrag_roh)
         for eintrag in suchergebnisse:
             url = URLS["GETMGL"].format(gruppierung=nami.grpId, mitglied=eintrag.id)
             with _anfrage_messen(statistik.mitgliederdetails):
-                details = nami._check_response(nami.s.get(url))
+                response = nami.s.get(url)
+                details = nami._check_response(response)
+            roh = None
+            if rohdaten is not None:
+                roh = {
+                    "Suchergebnis (Ausschnitt)": roh_nach_id.get(eintrag.id, []),
+                    "Mitgliedsdetails": (
+                        response.json() if isinstance(response, requests.Response) else details
+                    ),
+                    "Tätigkeitslisten": [],
+                    "Tätigkeitsdetails": [],
+                }
             felder = ("beitragsart", "eintrittsdatum", "strasse", "plz", "ort")
             daten = {feld: details[feld] for feld in felder if feld in details}
             if daten.get("eintrittsdatum") in (None, ""):
                 daten.pop("eintrittsdatum", None)
             daten["beitragsart"] = details["beitragsart"]
             stammdaten = MitgliedSchema(only=felder).load(daten)
-            taetigkeiten = list(aktive_taetigkeiten(nami, eintrag.id, heute, statistik=statistik))
+            taetigkeiten = list(aktive_taetigkeiten(
+                nami, eintrag.id, heute, statistik=statistik, rohdaten=roh,
+            ))
+            if rohdaten is not None:
+                rohdaten[eintrag.id] = roh
             stufen_namen = {1: "Wölfling", 2: "Jungpfadfinder", 3: "Pfadfinder", 4: "Rover"}
             aktive_stufen = tuple(dict.fromkeys(
                 stufen_namen[untergliederung]

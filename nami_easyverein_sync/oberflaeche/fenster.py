@@ -3,12 +3,14 @@ import threading
 import tkinter as tk
 from collections import Counter
 from datetime import date
+from functools import partial
 from tkinter import messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 
 from marshmallow import ValidationError
 from requests import HTTPError
 
+from ..api_daten import ApiDaten
 from ..easyverein_service import (
     EasyVereinStatus, EasyVereinFehler, gruppen_laden, mitgliedsnummern_laden,
     schluessel_laden, schluessel_speichern,
@@ -23,7 +25,8 @@ from ..nami_service import (
 )
 from ..vergleich import Datenvergleich, VergleichStatus, daten_vergleichen
 from .dialoge import (
-    AbweichungenBearbeitenDialog, MitgliedAnlegenDialog, UngespeicherteEinstellungenDialog,
+    AbweichungenBearbeitenDialog, ApiDatenDialog, MitgliedAnlegenDialog,
+    UngespeicherteEinstellungenDialog,
 )
 from .hilfen import fenstergroesse_an_bildschirm_anpassen, widget_im_canvas_sichtbar
 
@@ -61,6 +64,7 @@ class Anwendung(tk.Tk):
         self.minsize(1040, 680)
         self._design_einrichten()
         self.mitglieder = []
+        self.api_daten = ApiDaten()
         self.nami_geladen = False
         self.ergebnisse = queue.Queue()
         self.nami_ereignisse: queue.Queue[NaMiFortschritt] = queue.Queue()
@@ -88,6 +92,9 @@ class Anwendung(tk.Tk):
             kopf, text="Einstellungen", command=self.einstellungen_oeffnen
         )
         self.einstellungen_button.pack(side="right", anchor="n")
+        ttk.Button(
+            kopf, text="API-Sitzungsverlauf", command=self.api_verlauf_oeffnen,
+        ).pack(side="right", anchor="n", padx=(0, 8))
         ttk.Label(kopf, text="Mitgliederabgleich", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             kopf,
@@ -385,6 +392,9 @@ class Anwendung(tk.Tk):
             command=self.abweichungen_bearbeiten, state="disabled",
         )
         self.bearbeiten_button.pack(side="left")
+        ttk.Button(
+            mitgliedsaktionen, text="API-Daten", command=self.api_daten_oeffnen,
+        ).pack(side="left", padx=(8, 0))
 
         tabellenrahmen = ttk.Frame(mitglieder_tab, style="App.TFrame")
         tabellenrahmen.pack(fill="both", expand=True)
@@ -461,6 +471,9 @@ class Anwendung(tk.Tk):
         self.unzugeordnet_suche.pack(side="left", fill="x", expand=True)
         ttk.Button(
             suchbereich, text="Filter zurücksetzen", command=lambda: self.unzugeordnet_filter.set("")
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            suchbereich, text="API-Daten", command=self.api_feldzuordnung_oeffnen,
         ).pack(side="left", padx=(6, 0))
         self.unzugeordnet_tabelle = ttk.Treeview(
             nicht_zugeordnet_tab, columns=("id", "nummer"), show="headings", selectmode="browse"
@@ -689,6 +702,7 @@ class Anwendung(tk.Tk):
         gruppen_geaendert = neue.gruppen != self.einstellungen.gruppen
         self.einstellungen = neue
         if feld_geaendert or gruppen_geaendert:
+            self.api_daten.lesedaten_leeren("easyVerein")
             self.easy_status = {}
             self.datenvergleiche = {}
             self.easy_unzugeordnet = ()
@@ -1121,6 +1135,39 @@ class Anwendung(tk.Tk):
     def _anlage_moeglich(self, mitglied):
         return not self._anlage_hinderungsgrund(mitglied)
 
+    def api_verlauf_oeffnen(self):
+        ApiDatenDialog(self, self.api_daten)
+
+    def api_daten_oeffnen(self):
+        auswahl = self.tabelle.selection()
+        mitglied = self.tabellen_mitglieder.get(auswahl[0]) if auswahl else None
+        if mitglied is None or type(mitglied.id) is not int:
+            messagebox.showwarning("API-Daten", "Bitte zuerst ein Mitglied auswählen.")
+            return
+        ApiDatenDialog(
+            self, self.api_daten, mitglied.id,
+            f"API-Daten: {mitglied.vorname} {mitglied.nachname} ({mitglied.nummer})",
+        )
+
+    def api_feldzuordnung_oeffnen(self):
+        auswahl = self.unzugeordnet_tabelle.selection()
+        id_ = self.unzugeordnet_tabelle.set(auswahl[0], "id") if auswahl else None
+        feld = next((feld for feld in self.easy_unzugeordnet if str(feld.id) == id_), None)
+        if feld is None:
+            messagebox.showwarning("API-Daten", "Bitte zuerst eine Feldzuordnung auswählen.")
+            return
+        ApiDatenDialog(
+            self, self.api_daten, titel=f"API-Daten: Feldzuordnung {feld.id}",
+            feldzuordnung_id=feld.id,
+        )
+
+    def _api_beobachter(self, mitglied, *schutzwerte):
+        return partial(
+            self.api_daten.schreiben, mitglied.id,
+            f"{mitglied.vorname} {mitglied.nachname} ({mitglied.nummer})",
+            schutzwerte=schutzwerte,
+        )
+
     def abweichungen_bearbeiten(self):
         auswahl = self.tabelle.selection()
         mitglied = self.tabellen_mitglieder.get(auswahl[0]) if auswahl else None
@@ -1153,6 +1200,7 @@ class Anwendung(tk.Tk):
         try:
             dialog = AbweichungenBearbeitenDialog(
                 self, mitglied.nummer, zugang, schluessel, self.einstellungen,
+                beobachter=self._api_beobachter(mitglied, zugang[1], schluessel),
             )
         finally:
             self.laeuft = False
@@ -1163,6 +1211,8 @@ class Anwendung(tk.Tk):
             self.auswahl_aktualisieren()
             return
         _schreibversuch, erfolgreich = dialog.result
+        self.api_daten.lesedaten_leeren("NaMi")
+        self.api_daten.lesedaten_leeren("easyVerein")
         if erfolgreich:
             messagebox.showinfo(
                 "Abweichungen bearbeiten",
@@ -1212,7 +1262,10 @@ class Anwendung(tk.Tk):
         self.bearbeiten_button.configure(state="disabled")
         self._einstellungen_bedienbar(False)
         try:
-            dialog = MitgliedAnlegenDialog(self, mitglied, self.einstellungen, schluessel)
+            dialog = MitgliedAnlegenDialog(
+                self, mitglied, self.einstellungen, schluessel,
+                beobachter=self._api_beobachter(mitglied, schluessel),
+            )
         finally:
             self.laeuft = False
             self.laden.configure(state="normal")
@@ -1223,6 +1276,7 @@ class Anwendung(tk.Tk):
             return
         schreibversuch, erfolgreich = dialog.result
         if schreibversuch:
+            self.api_daten.lesedaten_leeren("easyVerein")
             self.anlage_gesperrt.add(mitglied.nummer)
             self.easy_abgeglichen = False
             self.easy_status = {}
@@ -1457,6 +1511,8 @@ class Anwendung(tk.Tk):
             messagebox.showerror("NaMi-Anmeldung", "Die Zugangsdaten konnten nicht sicher gespeichert "
                                  f"werden ({type(fehler).__name__}).")
             return
+        self.api_daten.lesedaten_leeren("NaMi")
+        self.api_daten.lesedaten_leeren("easyVerein")
         self.mitglieder = []
         self.nami_geladen = False
         self.easy_status = {}
@@ -1484,6 +1540,8 @@ class Anwendung(tk.Tk):
             messagebox.showwarning("NaMi-Anmeldung", "Bitte zuerst die NaMi-Zugangsdaten speichern.")
             return
         self.nach_aenderung_abgleichen = nach_aenderung
+        self.api_daten.lesedaten_leeren("NaMi")
+        self.api_daten.lesedaten_leeren("easyVerein")
         nummer, passwort = zugangsdaten
         self.mitglieder = []
         self.nami_geladen = False
@@ -1519,9 +1577,12 @@ class Anwendung(tk.Tk):
 
     def laden_im_hintergrund(self, nummer, passwort):
         try:
-            self.ergebnisse.put((mitglieder_laden(
-                nummer, passwort, fortschritt=self.nami_ereignisse.put,
-            ), None))
+            rohdaten = {}
+            mitglieder = mitglieder_laden(
+                nummer, passwort, fortschritt=self.nami_ereignisse.put, rohdaten=rohdaten,
+            )
+            self.api_daten.lesedaten_setzen("NaMi", rohdaten, schutzwerte=(passwort,))
+            self.ergebnisse.put((mitglieder, None))
         except ValidationError as fehler:
             felder = ", ".join(validierungsdetails(fehler.messages)) or "(nicht angegeben)"
             self.ergebnisse.put((None, f"ValidationError\nBetroffene Felder: {felder}"))
@@ -1610,6 +1671,7 @@ class Anwendung(tk.Tk):
             messagebox.showerror("easyVerein", f"Der Schlüssel konnte nicht sicher gespeichert werden "
                                  f"({type(fehler).__name__}).")
             return
+        self.api_daten.lesedaten_leeren("easyVerein")
         self.easy_status = {}
         self.datenvergleiche = {}
         self.easy_unzugeordnet = ()
@@ -1632,6 +1694,7 @@ class Anwendung(tk.Tk):
         if not schluessel:
             messagebox.showwarning("easyVerein", "Bitte zuerst einen API-Schlüssel speichern.")
             return
+        self.api_daten.lesedaten_leeren("easyVerein")
         self.easy_status = {}
         self.datenvergleiche = {}
         self.easy_unzugeordnet = ()
@@ -1653,14 +1716,31 @@ class Anwendung(tk.Tk):
                 m.nummer for m in self.mitglieder if m.status.casefold() == "aktiv" and m.nummer
             )
             mehrfach = {m.nummer for m in self.mitglieder if m.nummer_mehrfach}
-            self.easy_ergebnisse.put((
-                mitgliedsnummern_laden(
-                    schluessel, feldname=self.einstellungen.feldname,
-                    nummern={nummer for nummer, anzahl in nummern.items()
-                             if anzahl == 1 and nummer not in mehrfach},
-                    gruppen_ids={gruppe.id for gruppe in self.einstellungen.gruppen.values()},
-                ), None, None
-            ))
+            rohdaten = {}
+            unzugeordnete_rohdaten = {}
+            ergebnis = mitgliedsnummern_laden(
+                schluessel, feldname=self.einstellungen.feldname,
+                nummern={nummer for nummer, anzahl in nummern.items()
+                         if anzahl == 1 and nummer not in mehrfach},
+                gruppen_ids={gruppe.id for gruppe in self.einstellungen.gruppen.values()},
+                rohdaten=rohdaten,
+                unzugeordnete_rohdaten=unzugeordnete_rohdaten,
+            )
+            self.api_daten.lesedaten_setzen(
+                "easyVerein", {
+                    **{
+                        m.id: rohdaten[m.nummer]
+                        for m in self.mitglieder
+                        if type(m.id) is int and m.nummer in rohdaten
+                        and nummern[m.nummer] == 1 and m.nummer not in mehrfach
+                    },
+                    **{
+                        ("feldzuordnung", id_): daten
+                        for id_, daten in unzugeordnete_rohdaten.items()
+                    },
+                }, schutzwerte=(schluessel,),
+            )
+            self.easy_ergebnisse.put((ergebnis, None, None))
         except EasyVereinFehler as fehler:
             self.easy_ergebnisse.put((None, str(fehler), None))
         except HTTPError as fehler:

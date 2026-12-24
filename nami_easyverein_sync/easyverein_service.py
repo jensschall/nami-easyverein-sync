@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import requests
 from keyring.backends.Windows import WinVaultKeyring
 
+from .api_daten import Schreibbeobachter, schreibanfrage
 from .einstellungen import STANDARD_FELD, Gruppe
 
 _BASE_URL = "https://easyverein.com/api/v3.0"
@@ -175,6 +176,7 @@ def _anlage_vorpruefen(
 def mitglied_anlegen(
     schluessel: str, daten: AnlageDaten, *, feldname: str = STANDARD_FELD,
     fortschritt: Callable[[str], None] | None = None,
+    beobachter: Schreibbeobachter | None = None,
 ) -> None:
     """Legt nach erneuter Dublettenprüfung ein Mitglied und seine Zuordnungen an."""
     if (not all(wert.strip() for wert in (
@@ -211,8 +213,11 @@ def mitglied_anlegen(
             try:
                 if fortschritt is not None:
                     fortschritt(f"easyVerein: {schritt} wird angelegt …")
-                antwort = session.post(
-                    f"{_BASE_URL}/{endpunkt}", json=inhalt, timeout=20, allow_redirects=False,
+                antwort = schreibanfrage(
+                    lambda: session.post(
+                        f"{_BASE_URL}/{endpunkt}", json=inhalt, timeout=20, allow_redirects=False,
+                    ),
+                    beobachter, "easyVerein", "POST", endpunkt, inhalt,
                 )
                 status = antwort.status_code
                 if status != 201:
@@ -575,6 +580,7 @@ def mitgliedsaenderungen_schreiben(
     schluessel: str, mitglied_id: int, kontakt_id: int,
     aenderungen: dict[str, str | date | None], entfernen: tuple[int, ...],
     hinzufuegen: tuple[int, ...], *, fortschritt: Callable[[str], None] | None = None,
+    beobachter: Schreibbeobachter | None = None,
 ) -> tuple[str, ...]:
     """Führt ausdrücklich ausgewählte easyVerein-Schritte ohne Wiederholung aus."""
     if (any(type(id_) is not int or id_ <= 0
@@ -622,9 +628,12 @@ def mitgliedsaenderungen_schreiben(
             try:
                 if fortschritt:
                     fortschritt(f"easyVerein: {titel} …")
-                antwort = session.request(
-                    methode, f"{_BASE_URL}/{endpunkt}", json=daten,
-                    timeout=20, allow_redirects=False,
+                antwort = schreibanfrage(
+                    lambda: session.request(
+                        methode, f"{_BASE_URL}/{endpunkt}", json=daten,
+                        timeout=20, allow_redirects=False,
+                    ),
+                    beobachter, "easyVerein", methode, endpunkt, daten,
                 )
                 status = antwort.status_code
                 if status != erwartet:
@@ -649,6 +658,8 @@ def mitgliedsaenderungen_schreiben(
 def mitgliedsnummern_laden(
     schluessel: str, heute: date | None = None, *, feldname: str = STANDARD_FELD,
     nummern: Collection[str] = (), gruppen_ids: Collection[int] = (),
+    rohdaten: dict[str, dict] | None = None,
+    unzugeordnete_rohdaten: dict[int, dict] | None = None,
 ) -> Abgleichsergebnis:
     """Gleicht DPSG-Mitgliedsnummern lesend mit aktiven easyVerein-Mitgliedern ab."""
     heute = heute or date.today()
@@ -670,10 +681,13 @@ def mitgliedsnummern_laden(
             "query": "{id,join_date,resignation_date,is_application}",
         })
         status = _mitgliedsstatusse_laden(mitglieder, heute)
+        mitglieder_roh = {mitglied["id"]: mitglied for mitglied in mitglieder}
         zuordnungen, zuordnungen_empfehlung = _seiten(session, "member-custom-field-assignment", {
             "query": "{id,value,user_object,custom_field}", "custom_field": feld_id,
         })
         treffer: dict[str, dict[int, str]] = defaultdict(dict)
+        referenzen_nach_nummer: dict[str, set[int]] = defaultdict(set)
+        nummern_nach_referenz: dict[int, set[str]] = defaultdict(set)
         ungeklaert = set()
         unzugeordnete_felder = []
         unzugeordnete_ids = set()
@@ -691,14 +705,30 @@ def mitgliedsnummern_laden(
                     raise EasyVereinFehler("easyVerein lieferte eine ungültige Feldzuordnungs-ID.")
                 unzugeordnete_ids.add(zuordnung_id)
                 unzugeordnete_felder.append(FeldzuordnungOhneMitglied(zuordnung_id, nummer))
+                if unzugeordnete_rohdaten is not None:
+                    unzugeordnete_rohdaten[zuordnung_id] = {
+                        "Mitgliedsnummernfeld": passende[0],
+                        "Feldzuordnung": zuordnung,
+                    }
                 if nummer:
                     ungeklaert.add(nummer)
                 continue
             mitglied_id = _referenz_id(zuordnung["user_object"], "member")
             if mitglied_id not in status:
                 raise EasyVereinFehler("Eine easyVerein-Feldzuordnung verweist auf ein nicht lesbares Mitglied.")
+            if nummer:
+                referenzen_nach_nummer[nummer].add(mitglied_id)
+                nummern_nach_referenz[mitglied_id].add(nummer)
             if nummer and status[mitglied_id] != "inaktiv":
                 treffer[nummer][mitglied_id] = status[mitglied_id]
+            if rohdaten is not None and nummer in nummern:
+                roh = rohdaten.setdefault(nummer, {
+                    "Mitgliedsnummernfeld": passende[0],
+                    "Feldzuordnungen": [], "Mitgliedschaft": [], "Vergleichsdaten": [],
+                    "Mitgliedergruppen": [],
+                })
+                roh["Feldzuordnungen"].append(zuordnung)
+                roh["Mitgliedschaft"].append(mitglieder_roh[mitglied_id])
         result = _abgleichsstatus_erstellen(treffer, ungeklaert)
         aktive_ids = Counter(
             id_
@@ -736,6 +766,10 @@ def mitgliedsnummern_laden(
                         "Der easyVerein-Mitgliedschaftsstatus hat sich während des Abrufs geändert."
                     )
                 daten_nach_id[id_] = _vergleichsdaten(mitglied, heute)
+                if rohdaten is not None:
+                    for nummer, mitglied_id in ids_nach_nummer.items():
+                        if mitglied_id == id_:
+                            rohdaten[nummer]["Vergleichsdaten"].append(mitglied)
         gruppen_gelesen = set()
         gruppen = sorted(set(gruppen_ids)) if daten_nach_id else []
         for start in range(0, len(gruppen), 100):
@@ -749,6 +783,12 @@ def mitgliedsnummern_laden(
                 if type(id_) is not int or id_ not in batch or id_ in gruppen_gelesen:
                     raise EasyVereinFehler("easyVerein lieferte unerwartete Mitgliedergruppen.")
                 gruppen_gelesen.add(id_)
+                if rohdaten is not None:
+                    for nummer, mitglied_id in ids_nach_nummer.items():
+                        mitglied_daten = daten_nach_id.get(mitglied_id)
+                        if (mitglied_daten is not None and mitglied_daten.gruppen_ids is not None
+                                and id_ in mitglied_daten.gruppen_ids):
+                            rohdaten[nummer]["Mitgliedergruppen"].append(gruppe)
         vergleichsdaten = {
             nummer: daten_nach_id[id_]
             for nummer, id_ in ids_nach_nummer.items() if id_ in daten_nach_id
@@ -756,6 +796,15 @@ def mitgliedsnummern_laden(
         empfehlungen = (feld_empfehlung, mitglieder_empfehlung, zuordnungen_empfehlung,
                         *daten_empfehlungen)
         empfehlung = True if True in empfehlungen else (None if None in empfehlungen else False)
+        if rohdaten is not None:
+            for nummer in nummern:
+                referenzen = referenzen_nach_nummer.get(nummer, set())
+                if (nummer in ungeklaert or len(referenzen) > 1
+                        or any(len(nummern_nach_referenz[id_]) > 1 for id_ in referenzen)):
+                    rohdaten[nummer] = {
+                        "Hinweis": "Die Zuordnung ist nicht eindeutig; "
+                        "easyVerein-Rohdaten werden nicht einem Mitglied zugeordnet."
+                    }
         return Abgleichsergebnis(
             result, empfehlung, tuple(unzugeordnete_felder), vergleichsdaten,
             frozenset(gruppen) - gruppen_gelesen,

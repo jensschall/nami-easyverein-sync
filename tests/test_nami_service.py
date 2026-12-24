@@ -66,6 +66,28 @@ class FakeNaMi:
 
 
 class NaMiServiceTests(unittest.TestCase):
+    def test_rohdaten_enthalten_nur_suchergebnis_des_zugehoerigen_mitglieds(self):
+        nami = FakeNaMi({})
+        seiten = iter([[eintrag(1)], [eintrag(2, "Inaktiv")], []])
+
+        def suchen(**_kwargs):
+            ergebnis = next(seiten)
+            nami._check_response([
+                {"id": e.id, "entries_vorname": e.vorname} for e in ergebnis
+            ])
+            return ergebnis
+
+        nami.search_all = suchen
+        rohdaten = {}
+        with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
+            mitglieder_laden("123", "passwort", rohdaten=rohdaten)
+        self.assertEqual(set(rohdaten), {1})
+        self.assertEqual(rohdaten[1]["Suchergebnis (Ausschnitt)"], [
+            {"id": 1, "entries_vorname": "Anna"},
+        ])
+        self.assertEqual(rohdaten[1]["Mitgliedsdetails"]["beitragsart"], "Normal")
+        self.assertEqual(rohdaten[1]["Tätigkeitslisten"], [[]])
+
     def test_ausgewaehlte_felder_schreiben_und_andere_erhalten(self):
         mitglied = Mitglied(
             "123", "Anna", "Muster", date(2012, 4, 3), "", "", "Aktiv",
@@ -82,14 +104,22 @@ class NaMiServiceTests(unittest.TestCase):
         nami.s.get.return_value = daten
         nami._check_response.side_effect = lambda antwort: antwort
         request = nami.s.request
+        request.return_value.status_code = 200
+        request.return_value.text = '{"success": true}'
+        vorgaenge = []
         with patch("nami_easyverein_sync.nami_service.NaMi", return_value=nami):
-            mitglied_aktualisieren("123", "pass", mitglied, {"vorname": "Anne", "geburtsdatum": None})
+            mitglied_aktualisieren(
+                "123", "pass", mitglied, {"vorname": "Anne", "geburtsdatum": None},
+                beobachter=lambda *daten: vorgaenge.append(daten),
+            )
         inhalt = request.call_args.kwargs["json"]
         self.assertEqual(inhalt["vorname"], "Anne")
         self.assertIsNone(inhalt["geburtsDatum"])
         self.assertEqual(inhalt["telefon1"], "012345")
         self.assertEqual(inhalt["version"], 2)
         self.assertEqual(request.call_args.args[0], "PUT")
+        self.assertEqual(vorgaenge[0][:2], ("NaMi", "PUT"))
+        self.assertEqual(vorgaenge[0][3:6], (inhalt, 200, '{"success": true}'))
 
     def test_zwischenzeitliche_aenderung_verhindert_schreibzugriff(self):
         mitglied = Mitglied("123", "Anna", "Muster", None, "", "", "Aktiv", id=9)

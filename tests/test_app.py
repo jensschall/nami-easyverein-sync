@@ -1,3 +1,4 @@
+import json
 import queue
 import threading
 import tkinter as tk
@@ -5,6 +6,7 @@ import unittest
 from dataclasses import replace
 from datetime import date
 from tkinter import font as tkfont
+from tkinter import ttk
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -12,8 +14,9 @@ from marshmallow import ValidationError
 from requests import HTTPError
 
 from nami_easyverein_sync.aenderungen import Auswahl, Feldaenderung, Momentaufnahme, Schreibfehler
+from nami_easyverein_sync.api_daten import ApiDaten
 from nami_easyverein_sync.oberflaeche.dialoge import (
-    AbweichungenBearbeitenDialog, AenderungsVorschauDialog, MitgliedAnlegenDialog,
+    AbweichungenBearbeitenDialog, AenderungsVorschauDialog, ApiDatenDialog, MitgliedAnlegenDialog,
     UngespeicherteEinstellungenDialog,
 )
 from nami_easyverein_sync.oberflaeche.fenster import Anwendung, validierungsdetails
@@ -28,6 +31,212 @@ from nami_easyverein_sync.vergleich import Datenvergleich, Feldvergleich, Vergle
 
 
 class FehlermeldungTests(unittest.TestCase):
+    def test_api_dialog_zeigt_lesedaten_und_schreibfehler(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as fehler:
+            self.skipTest(f"Grafische Oberfläche nicht verfügbar: {fehler}")
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        speicher = ApiDaten()
+        speicher.lesedaten_setzen("NaMi", {42: {
+            "vorname": "Anna", "lang": "x" * 300, "details": {"werte": [True, None, {}, []]},
+        }})
+        speicher.schreiben(42, "Anna", "NaMi", "PUT", "mitglied/42", {"name": "Anne"},
+                           None, None, "Timeout")
+        speicher.schreiben(42, "Anna", "easyVerein", "POST", "member", {"aktiv": True},
+                           201, '{"id": 7, "gruppen": ["Rover"]}')
+        speicher.schreiben(42, "Anna", "easyVerein", "DELETE", "member/7", None,
+                           403, "Nicht erlaubt")
+        speicher.schreiben(42, "Anna", "easyVerein", "DELETE", "member/8", None, 204, "")
+        speicher.schreiben(42, "Anna", "easyVerein", "PATCH", "member/9", {},
+                           200, "null")
+        dialog = ApiDatenDialog.__new__(ApiDatenDialog)
+        tk.Toplevel.__init__(dialog, root)
+        dialog.withdraw()
+        dialog.speicher = speicher
+        dialog.mitglied_id = 42
+        dialog.feldzuordnung_id = None
+        inhalt = ttk.Frame(dialog)
+        dialog.body(inhalt)
+        tabs = next(widget for widget in inhalt.winfo_children() if isinstance(widget, ttk.Notebook))
+        self.assertEqual([tabs.tab(tab, "text") for tab in tabs.tabs()],
+                         ["NaMi", "easyVerein", "Schreibvorgänge"])
+        teilungen = [
+            next(widget for widget in tabs.nametowidget(tab).winfo_children()
+                 if isinstance(widget, ttk.Panedwindow))
+            for tab in tabs.tabs()
+        ]
+        self.assertTrue(all(str(teilung["orient"]) == "horizontal" for teilung in teilungen))
+        bereiche = [
+            [teilung.nametowidget(pane) for pane in teilung.panes()]
+            for teilung in teilungen
+        ]
+        baeume = [next(widget for widget in links.winfo_children() if isinstance(widget, ttk.Treeview))
+                  for links, rechts in bereiche]
+        rohtexte = [next(widget for widget in rechts.winfo_children() if isinstance(widget, tk.Text))
+                    for links, rechts in bereiche]
+        self.assertTrue(all(str(rohtext["state"]) == "disabled" for rohtext in rohtexte))
+        roh_nami = json.loads(rohtexte[0].get("1.0", "end"))
+        roh_easy = json.loads(rohtexte[1].get("1.0", "end"))
+        roh_vorgaenge = list(json.loads(rohtexte[2].get("1.0", "end")).values())
+        self.assertEqual(roh_nami["Daten"]["details"]["werte"], [True, None, {}, []])
+        self.assertIn("Keine aktuellen", roh_easy["Hinweis"])
+        self.assertEqual(roh_vorgaenge[1]["Payload"], {"aktiv": True})
+        self.assertEqual(roh_vorgaenge[1]["Antwort"]["gruppen"], ["Rover"])
+        self.assertEqual(roh_vorgaenge[2]["Antwort (kein JSON)"], "Nicht erlaubt")
+        self.assertEqual(roh_vorgaenge[3]["Antwort"], "Leerer Antwort-Body")
+        self.assertIsNone(roh_vorgaenge[4]["Antwort"])
+
+        def knoten(baum, eltern, name):
+            return next(id_ for id_ in baum.get_children(eltern)
+                        if baum.item(id_, "text") == name)
+
+        daten = knoten(baeume[0], "", "Daten")
+        self.assertEqual(baeume[0].set(knoten(baeume[0], daten, "vorname"), "wert"), '"Anna"')
+        self.assertGreater(int(baeume[0].column("wert", "width")), 500)
+        details = knoten(baeume[0], daten, "details")
+        liste = knoten(baeume[0], details, "werte")
+        for baum in baeume:
+            offen = list(baum.get_children())
+            while offen:
+                id_ = offen.pop()
+                kinder = baum.get_children(id_)
+                if kinder:
+                    self.assertTrue(baum.item(id_, "open"), baum.item(id_, "text"))
+                    offen.extend(kinder)
+        baeume[0].item(details, open=False)
+        self.assertFalse(baeume[0].item(details, "open"))
+        baeume[0].item(details, open=True)
+        self.assertTrue(baeume[0].item(details, "open"))
+        for index, erwartet in enumerate(("true", "null", "{}", "[]")):
+            self.assertEqual(baeume[0].set(knoten(baeume[0], liste, f"[{index}]"), "wert"), erwartet)
+        hinweis = knoten(baeume[1], "", "Hinweis")
+        self.assertIn("Keine aktuellen", baeume[1].set(hinweis, "wert"))
+        timeout, erfolg, textfehler, leer, json_null = baeume[2].get_children()
+        self.assertEqual(baeume[2].set(knoten(baeume[2], timeout, "Fehler"), "wert"), '"Timeout"')
+        self.assertEqual(baeume[2].set(knoten(baeume[2], timeout, "Antwort"), "wert"),
+                         '"Keine Antwort erhalten"')
+        payload = knoten(baeume[2], timeout, "Payload")
+        self.assertEqual(baeume[2].set(knoten(baeume[2], payload, "name"), "wert"), '"Anne"')
+        antwort = knoten(baeume[2], erfolg, "Antwort")
+        self.assertEqual(baeume[2].set(knoten(baeume[2], antwort, "id"), "wert"), "7")
+        gruppen = knoten(baeume[2], antwort, "gruppen")
+        self.assertEqual(baeume[2].set(knoten(baeume[2], gruppen, "[0]"), "wert"), '"Rover"')
+        self.assertEqual(baeume[2].set(knoten(baeume[2], textfehler, "Antwort (kein JSON)"), "wert"),
+                         '"Nicht erlaubt"')
+        self.assertEqual(baeume[2].set(knoten(baeume[2], leer, "Antwort"), "wert"),
+                         '"Leerer Antwort-Body"')
+        self.assertEqual(baeume[2].set(knoten(baeume[2], json_null, "Antwort"), "wert"), "null")
+
+    def test_api_daten_dialog_verwendet_die_interne_id_des_ausgewaehlten_mitglieds(self):
+        mitglied = Mitglied("123", "Anna", "Muster", None, "", "", "Aktiv", id=42)
+        tabelle = MagicMock()
+        tabelle.selection.return_value = ("zeile",)
+        speicher = object()
+        anwendung = SimpleNamespace(
+            tabelle=tabelle, tabellen_mitglieder={"zeile": mitglied}, api_daten=speicher,
+        )
+        with patch("nami_easyverein_sync.oberflaeche.fenster.ApiDatenDialog") as dialog:
+            Anwendung.api_daten_oeffnen(anwendung)
+        self.assertEqual(dialog.call_args.args[1:3], (speicher, 42))
+
+    def test_api_daten_fuer_ausgewaehlte_feldzuordnung_oeffnen(self):
+        tabelle = MagicMock()
+        tabelle.selection.return_value = ("auswahl",)
+        tabelle.set.return_value = "11"
+        speicher = ApiDaten()
+        anwendung = SimpleNamespace(
+            unzugeordnet_tabelle=tabelle, easy_unzugeordnet=(
+                FeldzuordnungOhneMitglied(11, ""), FeldzuordnungOhneMitglied(12, "123"),
+            ), api_daten=speicher,
+        )
+        with patch("nami_easyverein_sync.oberflaeche.fenster.ApiDatenDialog") as dialog:
+            Anwendung.api_feldzuordnung_oeffnen(anwendung)
+        dialog.assert_called_once_with(
+            anwendung, speicher, titel="API-Daten: Feldzuordnung 11", feldzuordnung_id=11,
+        )
+        tabelle.selection.return_value = ()
+        with patch("nami_easyverein_sync.oberflaeche.fenster.ApiDatenDialog") as dialog, \
+             patch("nami_easyverein_sync.oberflaeche.fenster.messagebox.showwarning") as warnung:
+            Anwendung.api_feldzuordnung_oeffnen(anwendung)
+        dialog.assert_not_called()
+        warnung.assert_called_once()
+
+    def test_abgleich_speichert_rohdaten_der_feldzuordnung_getrennt_vom_mitglied(self):
+        mitglied = Mitglied("123", "Anna", "Muster", None, "", "", "Aktiv", id=11)
+        speicher = ApiDaten()
+        anwendung = SimpleNamespace(
+            mitglieder=[mitglied], einstellungen=Einstellungen(), api_daten=speicher,
+            easy_ergebnisse=queue.Queue(),
+        )
+
+        def laden(_schluessel, *, rohdaten, unzugeordnete_rohdaten, **_optionen):
+            rohdaten["123"] = {"mitglied": "Anna"}
+            unzugeordnete_rohdaten[11] = {
+                "Feldzuordnung": {"id": 11, "user_object": None, "value": "123", "token": "geheim"},
+            }
+            return Abgleichsergebnis({}, False, (FeldzuordnungOhneMitglied(11, "123"),))
+
+        with patch("nami_easyverein_sync.oberflaeche.fenster.mitgliedsnummern_laden", side_effect=laden):
+            Anwendung.easy_im_hintergrund(anwendung, "test-token")
+        ergebnis, fehler, _status = anwendung.easy_ergebnisse.get_nowait()
+        self.assertIsNone(fehler)
+        self.assertEqual(ergebnis.unzugeordnete_felder, (FeldzuordnungOhneMitglied(11, "123"),))
+        self.assertEqual(speicher.lesedaten("easyVerein", 11)[1], {"mitglied": "Anna"})
+        self.assertEqual(speicher.lesedaten("easyVerein", ("feldzuordnung", 11))[1], {
+            "Feldzuordnung": {"id": 11, "user_object": None, "value": "123", "token": "[geschützt]"},
+        })
+
+    def test_api_dialog_zeigt_nur_die_ausgewaehlte_feldzuordnung(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as fehler:
+            self.skipTest(f"Grafische Oberfläche nicht verfügbar: {fehler}")
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        speicher = ApiDaten()
+        speicher.lesedaten_setzen("easyVerein", {
+            11: {"mitglied": "Nicht zuordnen"},
+            ("feldzuordnung", 11): {"Feldzuordnung": {"id": 11, "user_object": None, "value": ""}},
+            ("feldzuordnung", 12): {"Feldzuordnung": {"id": 12, "value": "Fremd"}},
+        })
+        speicher.schreiben(11, "Mitglied", "easyVerein", "PATCH", "member/11", {}, 200, "{}")
+        dialog = ApiDatenDialog.__new__(ApiDatenDialog)
+        tk.Toplevel.__init__(dialog, root)
+        dialog.withdraw()
+        dialog.speicher = speicher
+        dialog.mitglied_id = None
+        dialog.feldzuordnung_id = 11
+        inhalt = ttk.Frame(dialog)
+        dialog.body(inhalt)
+        tabs = next(w for w in inhalt.winfo_children() if isinstance(w, ttk.Notebook))
+        self.assertEqual([tabs.tab(tab, "text") for tab in tabs.tabs()], ["easyVerein"])
+        teilung = next(w for w in tabs.nametowidget(tabs.tabs()[0]).winfo_children()
+                       if isinstance(w, ttk.Panedwindow))
+        links, rechts = [teilung.nametowidget(pane) for pane in teilung.panes()]
+        baum = next(w for w in links.winfo_children() if isinstance(w, ttk.Treeview))
+        daten = next(id_ for id_ in baum.get_children() if baum.item(id_, "text") == "Daten")
+        self.assertTrue(baum.item(daten, "open"))
+        rohtext = next(w for w in rechts.winfo_children() if isinstance(w, tk.Text))
+        roh = json.loads(rohtext.get("1.0", "end"))
+        self.assertEqual(roh["Daten"]["Feldzuordnung"], {"id": 11, "user_object": None, "value": ""})
+        self.assertNotIn("Fremd", rohtext.get("1.0", "end"))
+        self.assertNotIn("Nicht zuordnen", rohtext.get("1.0", "end"))
+
+    def test_api_baum_kopiert_teilbaum_oder_textwert(self):
+        baum = MagicMock()
+        baum.selection.return_value = ("auswahl",)
+        teilbaum = {"stufen": ["Rover"], "aktiv": True}
+        self.assertEqual(ApiDatenDialog._knoten_kopieren(baum, {"auswahl": teilbaum}), "break")
+        self.assertEqual(json.loads(baum.clipboard_append.call_args.args[0]), teilbaum)
+        ApiDatenDialog._knoten_kopieren(baum, {"auswahl": "Zeile 1\nZeile 2"})
+        baum.clipboard_append.assert_called_with("Zeile 1\nZeile 2")
+        baum.selection.return_value = ()
+        baum.clipboard_append.reset_mock()
+        ApiDatenDialog._knoten_kopieren(baum, {})
+        baum.clipboard_append.assert_not_called()
+
     def test_dialoggroesse_beruecksichtigt_kleinen_bildschirm(self):
         fenster = MagicMock()
         fenster.winfo_screenwidth.return_value = 640
@@ -302,6 +511,28 @@ class AnmeldungTests(unittest.TestCase):
         anwendung._namensfilter_fokussieren()
         self.assertIs(anwendung.focus_lastfor(), anwendung.unzugeordnet_suche)
 
+    def test_api_daten_button_oeffnet_gefilterte_feldzuordnung(self):
+        anwendung = self.anwendung
+        anwendung.easy_unzugeordnet = (
+            FeldzuordnungOhneMitglied(21, "ABC123"),
+            FeldzuordnungOhneMitglied(12, "xyz456"),
+        )
+        anwendung._unzugeordnete_anzeigen()
+        anwendung.unzugeordnete_sortieren("id")
+        anwendung.unzugeordnet_filter.set("XYZ")
+        tabelle = anwendung.unzugeordnet_tabelle
+        tabelle.selection_set(tabelle.get_children()[0])
+        button = next(
+            widget for widget in anwendung.unzugeordnet_suche.master.winfo_children()
+            if isinstance(widget, ttk.Button) and widget["text"] == "API-Daten"
+        )
+        with patch("nami_easyverein_sync.oberflaeche.fenster.ApiDatenDialog") as dialog:
+            button.invoke()
+        dialog.assert_called_once_with(
+            anwendung, anwendung.api_daten, titel="API-Daten: Feldzuordnung 12",
+            feldzuordnung_id=12,
+        )
+
     def test_feldzuordnungen_kontextmenue_kopiert_zelle_und_zeile(self):
         anwendung = self.anwendung
         anwendung.notebook.select(1)
@@ -365,7 +596,7 @@ class AnmeldungTests(unittest.TestCase):
         anwendung = self.anwendung
         mitglied = Mitglied("1", "Anna", "Muster", None, "", "", "Aktiv")
 
-        def laden(nummer, passwort, *, fortschritt):
+        def laden(nummer, passwort, *, fortschritt, rohdaten):
             fortschritt(NaMiFortschritt(0, 1))
             fortschritt(NaMiFortschritt(1, 1))
             return [mitglied]
@@ -1249,6 +1480,7 @@ class AnmeldungTests(unittest.TestCase):
         def erstellt(daten):
             antwort = MagicMock(status_code=201)
             antwort.json.return_value = daten
+            antwort.text = json.dumps(daten)
             return antwort
 
         session.get.side_effect = [
@@ -1777,6 +2009,9 @@ class AnmeldungTests(unittest.TestCase):
         anwendung.easy_status = {
             "1": EasyVereinStatus.AKTIVE_MITGLIEDSCHAFT_GEFUNDEN.value
         }
+        anwendung.api_daten.lesedaten_setzen(
+            "easyVerein", {("feldzuordnung", 11): {"id": 11}},
+        )
         anwendung.filter["Status"].set("Alle")
         with patch("nami_easyverein_sync.oberflaeche.fenster.schluessel_laden", return_value="test-token"), \
              patch("nami_easyverein_sync.oberflaeche.fenster.threading.Thread"), \
@@ -1790,6 +2025,7 @@ class AnmeldungTests(unittest.TestCase):
             EasyVereinStatus.NOCH_NICHT_GEPRUEFT.value,
         )
         anzeigen.assert_called_once_with("easyVerein", "Testfehler")
+        self.assertIsNone(anwendung.api_daten.lesedaten("easyVerein", ("feldzuordnung", 11)))
 
     def test_erneuerungshinweis_wird_angezeigt(self):
         anwendung = self.anwendung
@@ -1883,7 +2119,8 @@ class AnmeldungTests(unittest.TestCase):
         with patch("nami_easyverein_sync.oberflaeche.fenster.mitgliedsnummern_laden", return_value=Abgleichsergebnis({}, False)) as laden:
             anwendung.easy_im_hintergrund("test-token")
         laden.assert_called_once_with(
-            "test-token", feldname="Neue Nummer", nummern=set(), gruppen_ids={42}
+            "test-token", feldname="Neue Nummer", nummern=set(), gruppen_ids={42}, rohdaten={},
+            unzugeordnete_rohdaten={},
         )
 
     def test_gruppen_abruf_behaelt_nicht_mehr_verfuegbare_zuordnung(self):
