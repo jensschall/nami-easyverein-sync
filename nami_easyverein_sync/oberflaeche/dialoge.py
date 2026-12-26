@@ -684,6 +684,7 @@ class AbweichungenBearbeitenDialog(simpledialog.Dialog):
     def body(self, master):
         self.configure(background="#F3F6FA")
         fenstergroesse_an_bildschirm_anpassen(self, 1100, 720, 680, 480)
+        self._dialog_inhalt = master
         master.configure(background="#F3F6FA")
         self.after_idle(lambda: master.pack_configure(fill="both", expand=True))
         master.columnconfigure(0, weight=1)
@@ -723,11 +724,10 @@ class AbweichungenBearbeitenDialog(simpledialog.Dialog):
 
     def buttonbox(self):
         fuss = ttk.Frame(self, padding=(12, 4, 12, 10))
-        fuss.pack(side="bottom", fill="x")
+        fuss.pack(side="bottom", fill="x", before=self._dialog_inhalt)
         self.status = tk.StringVar(value="Daten werden geladen …")
         self.auswahl_text = tk.StringVar(value="Noch keine Änderungen ausgewählt")
         info = ttk.Frame(fuss)
-        info.pack(side="left", fill="x", expand=True)
         ttk.Label(info, textvariable=self.auswahl_text).pack(anchor="w")
         self.status_label = ttk.Label(info, textvariable=self.status, wraplength=550)
         self.status_label.pack(anchor="w", fill="x")
@@ -738,6 +738,7 @@ class AbweichungenBearbeitenDialog(simpledialog.Dialog):
             style="Accent.TButton",
         )
         self.speichern_button.pack(side="right", padx=(8, 0))
+        info.pack(side="left", fill="x", expand=True)
         self.bind("<Escape>", self.cancel)
 
     @staticmethod

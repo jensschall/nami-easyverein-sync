@@ -33,6 +33,14 @@ Alternativ ist der Start mit `uv run python app.py` oder
 
 Einrichtung und Start ohne `uv`:
 
+[IMPORTANT]
+====
+Bei diesem Installationsweg wird `uv.lock` nicht berücksichtigt.
+`pip` löst die Abhängigkeiten anhand der Versionsbereiche in `pyproject.toml`
+neu auf; dadurch können andere Versionen als bei `uv sync` installiert werden.
+Für reproduzierbare Installationen wird daher `uv sync` empfohlen.
+====
+
 [source,powershell]
 ----
 python -m venv .venv

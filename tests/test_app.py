@@ -30,6 +30,29 @@ from nami_easyverein_sync.nami_service import Mitglied, NaMiFortschritt
 from nami_easyverein_sync.vergleich import Datenvergleich, Feldvergleich, VergleichStatus
 
 
+def _dialoggroesse_abwarten(dialog, breite, hoehe, timeout_ms=5000):
+    if (dialog.winfo_width(), dialog.winfo_height()) == (breite, hoehe):
+        dialog.update_idletasks()
+        return True
+
+    zustand = tk.StringVar(master=dialog, value="")
+
+    def konfiguriert(event):
+        if event.widget is dialog and (event.width, event.height) == (breite, hoehe):
+            zustand.set("bereit")
+
+    bindung = dialog.bind("<Configure>", konfiguriert, add="+")
+    timeout_id = dialog.after(timeout_ms, lambda: zustand.set("timeout"))
+    try:
+        dialog.geometry(f"{breite}x{hoehe}")
+        dialog.wait_variable(zustand)
+        dialog.update_idletasks()
+        return zustand.get() == "bereit"
+    finally:
+        dialog.unbind("<Configure>", bindung)
+        dialog.after_cancel(timeout_id)
+
+
 class FehlermeldungTests(unittest.TestCase):
     def test_api_dialog_zeigt_lesedaten_und_schreibfehler(self):
         try:
@@ -286,6 +309,28 @@ class AnmeldungTests(unittest.TestCase):
         for timer in self.anwendung.tk.splitlist(self.anwendung.tk.call("after", "info")):
             self.anwendung.after_cancel(timer)
         self.anwendung.destroy()
+
+    def test_dialoggroesse_wartet_auf_fenstermanager_und_meldet_timeout(self):
+        dialog = tk.Toplevel(self.anwendung)
+        try:
+            dialog.geometry("900x700")
+            button = ttk.Button(dialog, text="Prüfen")
+            button.pack(side="bottom", anchor="e")
+            dialog.update()
+            geometry = dialog.geometry
+            with patch.object(dialog, "geometry",
+                              side_effect=lambda wert: dialog.after(100, geometry, wert)):
+                self.assertTrue(_dialoggroesse_abwarten(dialog, 680, 480))
+            self.assertEqual((dialog.winfo_width(), dialog.winfo_height()), (680, 480))
+            self.assertLessEqual(button.winfo_rootx() + button.winfo_width(),
+                                 dialog.winfo_rootx() + dialog.winfo_width())
+            self.assertLessEqual(button.winfo_rooty() + button.winfo_height(),
+                                 dialog.winfo_rooty() + dialog.winfo_height())
+            self.assertTrue(_dialoggroesse_abwarten(dialog, 680, 480))
+            with patch.object(dialog, "geometry"):
+                self.assertFalse(_dialoggroesse_abwarten(dialog, 700, 500, timeout_ms=100))
+        finally:
+            dialog.destroy()
 
     def test_mitgliedsaktionen_liegen_direkt_ueber_der_mitgliedertabelle(self):
         anwendung = self.anwendung
@@ -730,6 +775,18 @@ class AnmeldungTests(unittest.TestCase):
         self.assertIn("mehrfach", anwendung._anlage_hinderungsgrund(mitglied))
 
     def test_abweichungsdialog_bestaetigt_leeren_und_explizite_gruppenauswahl(self):
+        self._abweichungsdialog_bestaetigt_leeren_und_explizite_gruppenauswahl()
+
+    def test_abweichungsdialog_schaltflaechen_bei_hoher_skalierung_sichtbar(self):
+        skalierung = self.anwendung.tk.call("tk", "scaling")
+        self.anwendung.tk.call("tk", "scaling", 2.5)
+        self.anwendung.style.configure("TLabel", font=("Segoe UI", 22))
+        try:
+            self._abweichungsdialog_bestaetigt_leeren_und_explizite_gruppenauswahl()
+        finally:
+            self.anwendung.tk.call("tk", "scaling", skalierung)
+
+    def _abweichungsdialog_bestaetigt_leeren_und_explizite_gruppenauswahl(self):
         anwendung = self.anwendung
         nami = Mitglied("1", "Anna", "Muster", None, "", "Wölflinge", "Aktiv",
                         strasse="", id=1)
@@ -742,6 +799,8 @@ class AnmeldungTests(unittest.TestCase):
         ))
         einstellungen = Einstellungen(gruppen={"Wölfling": Gruppe(1, "Wölflinge")})
         beobachtet = []
+        geometrie = []
+        groesse_bestaetigt = []
 
         def bedienen():
             dialog = next(w for w in anwendung.winfo_children()
@@ -757,12 +816,33 @@ class AnmeldungTests(unittest.TestCase):
             easy_ziel.set(True)
             dialog.entfernen[20].set(True)
             dialog.hinzufuegen[1].set(True)
-            dialog.geometry("680x480")
-            dialog.update_idletasks()
-            beobachtet.append(
-                dialog.speichern_button.winfo_rooty() + dialog.speichern_button.winfo_height()
+            groesse_bestaetigt.append(_dialoggroesse_abwarten(dialog, 680, 480))
+            if not groesse_bestaetigt[-1]:
+                dialog.cancel()
+                return
+            schaltflaechen = (dialog.speichern_button, dialog.schliessen_button)
+            beobachtet.append(tuple(
+                bool(button.winfo_ismapped())
+                and button.winfo_width() >= button.winfo_reqwidth()
+                and button.winfo_height() >= button.winfo_reqheight()
+                and dialog.winfo_rootx() <= button.winfo_rootx()
+                and button.winfo_rootx() + button.winfo_width()
+                <= dialog.winfo_rootx() + dialog.winfo_width()
+                and dialog.winfo_rooty() <= button.winfo_rooty()
+                and button.winfo_rooty() + button.winfo_height()
                 <= dialog.winfo_rooty() + dialog.winfo_height()
-            )
+                for button in schaltflaechen
+            ))
+            geometrie.append({
+                "dialog": (dialog.winfo_rootx(), dialog.winfo_rooty(),
+                           dialog.winfo_width(), dialog.winfo_height()),
+                "schaltflaechen": [
+                    (button.winfo_ismapped(), button.winfo_rootx(), button.winfo_rooty(),
+                     button.winfo_width(), button.winfo_height(),
+                     button.winfo_reqwidth(), button.winfo_reqheight())
+                    for button in schaltflaechen
+                ],
+            })
             dialog.speichern()
 
         anwendung.after(50, bedienen)
@@ -773,8 +853,9 @@ class AnmeldungTests(unittest.TestCase):
             dialog = AbweichungenBearbeitenDialog(
                 anwendung, "1", ("1", "pass"), "token", einstellungen,
             )
+        self.assertEqual(groesse_bestaetigt, [True], "Dialoggröße nicht rechtzeitig bestätigt")
         self.assertEqual(dialog.result, (True, True))
-        self.assertEqual(beobachtet, [(False, False, False, False), True])
+        self.assertEqual(beobachtet, [(False, False, False, False), (True, True)], geometrie)
         bestaetigen.assert_called_once()
         self.assertIn("Gruppe löschen: Andere", vorschau.call_args.args[1])
         self.assertIn("Gruppe hinzufügen: Wölflinge", vorschau.call_args.args[1])
@@ -1189,11 +1270,14 @@ class AnmeldungTests(unittest.TestCase):
             aktive_stufen=("Wölfling", "Jungpfadfinder", "Pfadfinder", "Rover"),
         )
         beobachtet = []
+        groesse_bestaetigt = []
 
         def bedienen():
             dialog = next(w for w in anwendung.winfo_children() if isinstance(w, MitgliedAnlegenDialog))
-            dialog.geometry("680x480")
-            dialog.update_idletasks()
+            groesse_bestaetigt.append(_dialoggroesse_abwarten(dialog, 680, 480))
+            if not groesse_bestaetigt[-1]:
+                dialog.cancel()
+                return
             beobachtet.append(dialog.canvas.bbox("all")[3] > dialog.canvas.winfo_height())
             beobachtet.append(
                 dialog.anlegen_button.winfo_rooty() + dialog.anlegen_button.winfo_height()
@@ -1226,6 +1310,7 @@ class AnmeldungTests(unittest.TestCase):
                 "Wölfling": Gruppe(1, "Wölflinge"), "Jungpfadfinder": Gruppe(2, "Jupfis"),
                 "Pfadfinder": Gruppe(3, "Pfadis"), "Rover": Gruppe(4, "Rover"),
             }), "token")
+        self.assertEqual(groesse_bestaetigt, [True], "Dialoggröße nicht rechtzeitig bestätigt")
         self.assertEqual(beobachtet, [True, True, True, ("Anna", "03.04.2012", True), False,
                                       "Gültiges Datum als TT.MM.JJJJ eingeben.", True])
         self.assertEqual(dialog.result, (True, True))
@@ -1413,6 +1498,7 @@ class AnmeldungTests(unittest.TestCase):
         anwendung = self.anwendung
         m = Mitglied("1", "Anna", "Muster", None, "", "Rover", "Aktiv")
         beobachtet = []
+        groesse_bestaetigt = []
         alte_schriften = {
             stil: anwendung.style.lookup(stil, "font")
             for stil in ("Dialog.TLabel", "DialogHint.TLabel", "TButton", "Accent.TButton")
@@ -1422,8 +1508,10 @@ class AnmeldungTests(unittest.TestCase):
 
         def bedienen():
             dialog = next(w for w in anwendung.winfo_children() if isinstance(w, MitgliedAnlegenDialog))
-            dialog.geometry("680x480")
-            dialog.update_idletasks()
+            groesse_bestaetigt.append(_dialoggroesse_abwarten(dialog, 680, 480))
+            if not groesse_bestaetigt[-1]:
+                dialog.cancel()
+                return
             dialog._fokus_sichtbar(SimpleNamespace(widget=dialog.eingaben["ort"]))
             dialog.update_idletasks()
             ort = dialog.eingaben["ort"]
@@ -1444,6 +1532,7 @@ class AnmeldungTests(unittest.TestCase):
             for stil, schrift in alte_schriften.items():
                 anwendung.style.configure(stil, font=schrift)
             anwendung.update()
+        self.assertEqual(groesse_bestaetigt, [True], "Dialoggröße nicht rechtzeitig bestätigt")
         self.assertEqual(beobachtet, [True, True, True])
 
     def test_anlage_startet_nach_bestaetigung_und_erneuert_den_abgleich(self):
