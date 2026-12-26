@@ -728,7 +728,6 @@ class AbweichungenBearbeitenDialog(simpledialog.Dialog):
         self.status = tk.StringVar(value="Daten werden geladen …")
         self.auswahl_text = tk.StringVar(value="Noch keine Änderungen ausgewählt")
         info = ttk.Frame(fuss)
-        info.pack(side="left", fill="x", expand=True)
         ttk.Label(info, textvariable=self.auswahl_text).pack(anchor="w")
         self.status_label = ttk.Label(info, textvariable=self.status, wraplength=550)
         self.status_label.pack(anchor="w", fill="x")
@@ -739,6 +738,7 @@ class AbweichungenBearbeitenDialog(simpledialog.Dialog):
             style="Accent.TButton",
         )
         self.speichern_button.pack(side="right", padx=(8, 0))
+        info.pack(side="left", fill="x", expand=True)
         self.bind("<Escape>", self.cancel)
 
     @staticmethod
