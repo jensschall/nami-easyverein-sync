@@ -102,10 +102,25 @@ eingerichteten `.venv`. Der Paketstart ist mit
 Direkte Abhängigkeiten werden in `pyproject.toml` gepflegt; `uv.lock` hält die
 aufgelösten Versionen fest. Nach Änderungen an Abhängigkeiten `uv lock`
 ausführen und beide Dateien gemeinsam prüfen. Eine zusätzliche
-`requirements.txt` wird nicht benötigt.
+`requirements.txt` wird nicht benötigt. Der alternative Installationsweg mit
+`pip install .` berücksichtigt `uv.lock` nicht und kann andere Versionen
+auflösen; für reproduzierbare Installationen `uv sync --locked` verwenden.
 
 PyNaMi ist auf einen konkreten Git-Commit festgelegt, damit Installationen
-reproduzierbar bleiben. Zugangsdaten oder echte Mitgliedsdaten gehören weder in
+reproduzierbar bleiben. Den Upstream-Stand zusätzlich manuell prüfen, bis ein
+Dependabot-Update für diese Git-Abhängigkeit erfolgreich verifiziert wurde.
+Die verwendete marshmallow-Version 3 erhält seit April 2026 keine
+Sicherheitsupdates mehr. Ein isolierter Test mit marshmallow 4 scheitert beim
+Import von PyNaMi, weil dessen `SearchSchema` den entfernten Feldparameter
+`default` verwendet. Vor einer Migration muss eine kompatible PyNaMi-Version
+verfügbar sein und mit den Projekttests geprüft werden.
+
+Nach Übernahme der Dependabot-Konfiguration in den Standardbranch werden
+wöchentlich direkte und indirekte uv-Abhängigkeiten sowie GitHub Actions
+geprüft. Update-Pull-Requests einschließlich Lockdatei und Testlauf prüfen und
+manuell zusammenführen. Sicherheitswarnungen und automatische
+Sicherheitsupdates müssen zusätzlich in den GitHub-Repository-Einstellungen
+aktiviert sein. Zugangsdaten oder echte Mitgliedsdaten gehören weder in
 Quellcode noch in Tests oder Pull-Request-Beispiele. `.env`-Dateien werden
 bereits durch `.gitignore` ausgeschlossen, sind aber keine Projektkonfiguration.
 
@@ -118,7 +133,8 @@ uv run python -m unittest discover -s tests -v
 ```
 
 GitHub Actions führt denselben Testlauf unter Windows mit Python 3.11 bei
-Pushes und Pull Requests aus. Für Änderungen an einem Dienst sollten
+Pushes und Pull Requests aus und prüft mit `--locked`, dass die Lockdatei zu
+den Projektmetadaten passt. Für Änderungen an einem Dienst sollten
 insbesondere die Tests des betroffenen Dienstes ergänzt oder ausgeführt werden.
 Die Tests ersetzen API- und Zugangsdatenzugriffe durch Testdoubles. Die
 Oberflächentests benötigen eine verfügbare Tk-Oberfläche und werden andernfalls
