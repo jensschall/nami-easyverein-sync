@@ -9,7 +9,7 @@ description = "Lokale Oberfläche für den Abgleich von NaMi und easyVerein"
 requires-python = ">=3.11"
 dependencies = [
     "pynami @ git+https://github.com/sscholz93/pynami.git@2c7116837fe3ee1eeb8c11f839dba764069cb08d",
-    "marshmallow>=3.13,<4",
+    "marshmallow>=3.13,<5",
     "requests>=2,<3",
     "keyring>=25,<26",
 ]
