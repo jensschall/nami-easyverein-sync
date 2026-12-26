@@ -730,6 +730,17 @@ class AnmeldungTests(unittest.TestCase):
         self.assertIn("mehrfach", anwendung._anlage_hinderungsgrund(mitglied))
 
     def test_abweichungsdialog_bestaetigt_leeren_und_explizite_gruppenauswahl(self):
+        self._abweichungsdialog_bestaetigt_leeren_und_explizite_gruppenauswahl()
+
+    def test_abweichungsdialog_schaltflaechen_bei_hoher_skalierung_sichtbar(self):
+        skalierung = self.anwendung.tk.call("tk", "scaling")
+        self.anwendung.tk.call("tk", "scaling", 2.5)
+        try:
+            self._abweichungsdialog_bestaetigt_leeren_und_explizite_gruppenauswahl()
+        finally:
+            self.anwendung.tk.call("tk", "scaling", skalierung)
+
+    def _abweichungsdialog_bestaetigt_leeren_und_explizite_gruppenauswahl(self):
         anwendung = self.anwendung
         nami = Mitglied("1", "Anna", "Muster", None, "", "Wölflinge", "Aktiv",
                         strasse="", id=1)
@@ -759,10 +770,16 @@ class AnmeldungTests(unittest.TestCase):
             dialog.hinzufuegen[1].set(True)
             dialog.geometry("680x480")
             dialog.update_idletasks()
-            beobachtet.append(
-                dialog.speichern_button.winfo_rooty() + dialog.speichern_button.winfo_height()
+            beobachtet.append(tuple(
+                bool(button.winfo_ismapped())
+                and dialog.winfo_rootx() <= button.winfo_rootx()
+                and button.winfo_rootx() + button.winfo_width()
+                <= dialog.winfo_rootx() + dialog.winfo_width()
+                and dialog.winfo_rooty() <= button.winfo_rooty()
+                and button.winfo_rooty() + button.winfo_height()
                 <= dialog.winfo_rooty() + dialog.winfo_height()
-            )
+                for button in (dialog.speichern_button, dialog.schliessen_button)
+            ))
             dialog.speichern()
 
         anwendung.after(50, bedienen)
@@ -774,7 +791,7 @@ class AnmeldungTests(unittest.TestCase):
                 anwendung, "1", ("1", "pass"), "token", einstellungen,
             )
         self.assertEqual(dialog.result, (True, True))
-        self.assertEqual(beobachtet, [(False, False, False, False), True])
+        self.assertEqual(beobachtet, [(False, False, False, False), (True, True)])
         bestaetigen.assert_called_once()
         self.assertIn("Gruppe löschen: Andere", vorschau.call_args.args[1])
         self.assertIn("Gruppe hinzufügen: Wölflinge", vorschau.call_args.args[1])
